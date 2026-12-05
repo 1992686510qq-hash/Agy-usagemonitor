@@ -340,7 +340,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         s = self.agy_monitor.summarize_monitor_rows(rows)
         self.assertAlmostEqual(s["idle_gw_up"], 1.0, places=5)
         self.assertAlmostEqual(s["idle_cw_up"], 0.0, places=5)
-        self.assertEqual(s["reset_counts"]["gw"], 2)
+        self.assertEqual(s["reset_counts"]["gw"], 1)
         self.assertEqual(s["reset_counts"]["cw"], 1)
 
     def test_denoiser_erases_phantom_pulse_and_rollback_without_stealing_local(self):
@@ -639,14 +639,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.1")
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.2")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.2.1", res["content"])
+            self.assertIn("0.2.2", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -707,9 +707,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.2.1/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.2.1/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.2.1/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.2.2/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.2.2/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.2.2/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -731,8 +731,8 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.paths.CONFIG_PATH))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", {}, "none"), (None, False, ""))
 
-        # 2. Ultra 5x priors: carbon/neon/hydrogen only; argon & 3p remain None
-        self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", {}, "ultra_5x"), (1.0, True, "preset:ultra_5x"))
+        # 2. Ultra 5x priors: carbon/neon/hydrogen/orchestrator only; argon & 3p remain None
+        self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", {}, "ultra_5x"), (2.0, True, "preset:ultra_5x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-pro-orchestrator", {}, "ultra_5x"), (1.0, True, "preset:ultra_5x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-neon-high", {}, "ultra_5x"), (0.5, True, "preset:ultra_5x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-hydrogen-high", {}, "ultra_5x"), (0.25, True, "preset:ultra_5x"))
@@ -741,7 +741,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(self.agy_usage.resolve_model_rate("claude-4-sonnet", {}, "ultra_5x"), (None, False, ""))
 
         # 3. Ultra 20x scales weekly % per 1M EqIn by 0.25 (4x pool capacity)
-        self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", {}, "ultra_20x"), (0.25, True, "preset:ultra_20x"))
+        self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", {}, "ultra_20x"), (0.5, True, "preset:ultra_20x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-neon-medium", {}, "ultra_20x"), (0.125, True, "preset:ultra_20x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-hydrogen-xhigh", {}, "ultra_20x"), (0.0625, True, "preset:ultra_20x"))
         self.assertEqual(self.agy_usage.resolve_model_rate("gemini-4-argon-medium", {}, "ultra_20x"), (None, False, ""))
@@ -758,7 +758,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         )
         self.assertEqual(
             self.agy_usage.resolve_model_rate("gemini-4-carbon-medium", local_rates, "ultra_5x"),
-            (1.0, True, "preset:ultra_5x"),
+            (2.0, True, "preset:ultra_5x"),
         )
 
         # 5. Dashboard action persists preset & reflects in payload + HTML
@@ -793,8 +793,8 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(payload["diagnostics"]["ratePreset"], "ultra_20x")
         carbon_row = next(m for m in payload["models"] if m["model"] == "gemini-4-carbon-medium")
         self.assertEqual(carbon_row["rateKind"], "preset")
-        self.assertAlmostEqual(carbon_row["rateWeekly"], 0.25, places=4)
-        self.assertAlmostEqual(carbon_row["estGw"], 0.025, places=4)
+        self.assertAlmostEqual(carbon_row["rateWeekly"], 0.5, places=4)
+        self.assertAlmostEqual(carbon_row["estGw"], 0.05, places=4)
 
         html = self.dashboard_ui.DASHBOARD_HTML
         self.assertIn("presetSelect", html)
@@ -1026,6 +1026,282 @@ class AgyUsageMonitorTests(unittest.TestCase):
 
         self.assertEqual(p1["reconciliation"], p2["reconciliation"])
         self.assertEqual(p1["diagnostics"], p2["diagnostics"])
+
+    def test_regime_shift_auto_calibration_and_piecewise_history(self):
+        # 5 quiet turns of carbon-high at 1.0%/1M, 2 later turns (1 ok + 1 isolated transcript_only) at 2.0%/1M,
+        # plus 4 stable turns of neon-high at 0.5%/1M to verify non-shifted models remain constant.
+        now_ts = time.time()
+        t0 = now_ts - 6 * 3600.0
+        resets_ok = {"g5": "2099-01-01T18:00:00Z", "gw": "2099-01-07T07:00:00Z", "c5": "", "cw": ""}
+
+        mon_rows = []
+        g5 = 0.0
+        gw = 0.0
+
+        def emit_tick(ts_val, local_active=0):
+            mon_rows.append(
+                {
+                    "ts": ts_val,
+                    "iso": datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds"),
+                    "ok": True,
+                    "idleSec": 5.0 if local_active else 900.0,
+                    "localActive": local_active,
+                    "g5": round(g5, 6),
+                    "gw": round(gw, 6),
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "events": [],
+                    "resets": dict(resets_ok),
+                }
+            )
+
+        ledger = []
+        cur_t = t0
+
+        def add_quiet_turn(model, dw, status="ok"):
+            nonlocal cur_t, g5, gw
+            emit_tick(cur_t - 120.0)
+            emit_tick(cur_t - 60.0)
+            s_ep = cur_t - 20.0
+            e_ep = cur_t + 20.0
+            pre_5, pre_w = g5, gw
+            emit_tick(cur_t, local_active=1)
+            g5 += dw * 4.0
+            gw += dw
+            emit_tick(cur_t + 60.0)
+            emit_tick(cur_t + 120.0)
+            emit_tick(cur_t + 180.0)
+            ledger.append(
+                {
+                    "ts": e_ep,
+                    "startTs": s_ep,
+                    "startIso": datetime.fromtimestamp(s_ep).astimezone().isoformat(timespec="seconds"),
+                    "endIso": datetime.fromtimestamp(e_ep).astimezone().isoformat(timespec="seconds"),
+                    "conversationId": f"conv-{len(ledger)}",
+                    "workspace": "RegimeWS",
+                    "model": model,
+                    "invocations": 1,
+                    "status": status,
+                    "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                    "tokenSteps": [{"step": len(ledger) + 1, "model": model, "input": 1_000_000, "cacheRead": 0, "output": 0}],
+                    "pools": (
+                        {}
+                        if status == "transcript_only"
+                        else {
+                            "gemini_5h": {"start": round(pre_5, 6), "end": round(g5, 6), "delta": round(dw * 4.0, 6), "reset": False, "resetsAt": resets_ok["g5"]},
+                            "gemini_weekly": {"start": round(pre_w, 6), "end": round(gw, 6), "delta": round(dw, 6), "reset": False, "resetsAt": resets_ok["gw"]},
+                        }
+                    ),
+                }
+            )
+            cur_t += 600.0
+
+        # Old regime: 5 carbon @ 1.0 + 4 neon @ 0.5
+        for _ in range(5):
+            add_quiet_turn("gemini-4-carbon-high", 1.0, status="ok")
+        for _ in range(4):
+            add_quiet_turn("gemini-4-neon-high", 0.5, status="ok")
+        old_phase_end = cur_t
+
+        # New regime: 2 carbon @ 2.0 (1 normal + 1 isolated transcript_only)
+        cur_t += 1200.0
+        add_quiet_turn("gemini-4-carbon-high", 2.0, status="ok")
+        new_phase_first = ledger[-1]["ts"]
+        add_quiet_turn("gemini-4-carbon-high", 2.0, status="transcript_only")
+
+        with open(self.paths.MONITOR_LOG, "w", encoding="utf-8") as f:
+            for r in mon_rows:
+                f.write(json.dumps(r) + "\n")
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            for r in ledger:
+                f.write(json.dumps(r) + "\n")
+
+        self.agy_usage.annotate_pool_anomalies(ledger)
+        overlapping, clusters = self.agy_usage.build_overlap_clusters(ledger)
+        clean_rows = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        rates, _samples, schedules = self.agy_usage.calibrate_weekly_model_rates(
+            ledger, overlapping, clusters, monitor_rows=mon_rows, clean_rows=clean_rows, gem_ratio=4.0, return_schedules=True
+        )
+        self.assertIn("gemini-4-carbon-high", schedules)
+        self.assertNotIn("gemini-4-neon-high", schedules)
+        self.assertAlmostEqual(schedules["gemini-4-carbon-high"]["prevRate"], 1.0, places=3)
+        self.assertAlmostEqual(schedules["gemini-4-carbon-high"]["newRate"], 2.0, places=3)
+        self.assertAlmostEqual(rates["gemini-4-carbon-high"], 2.0, places=3)
+        self.assertAlmostEqual(rates["gemini-4-neon-high"], 0.5, places=3)
+
+        # Piecewise resolution
+        self.assertAlmostEqual(
+            self.agy_usage.resolve_model_rate("gemini-4-carbon-high", rates, at_ts=old_phase_end - 10.0, rate_schedules=schedules)[0],
+            1.0,
+            places=3,
+        )
+        self.assertAlmostEqual(
+            self.agy_usage.resolve_model_rate("gemini-4-carbon-high", rates, at_ts=new_phase_first + 5.0, rate_schedules=schedules)[0],
+            2.0,
+            places=3,
+        )
+
+        # Piecewise summary & dashboard model rows: 5*1.0 + 2*2.0 + 4*0.5 = 11.0% (NOT 7*2.0 + 2.0 = 16.0%)
+        s = self.agy_usage.summarize_period(
+            ledger, datetime.fromtimestamp(t0 - 60.0), rates, five_h_to_weekly=0.25, rate_schedules=schedules
+        )
+        self.assertAlmostEqual(s["local_est_gw"], 11.0, places=3)
+
+        payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+        c_row = next(m for m in payload["models"] if m["model"] == "gemini-4-carbon-high")
+        n_row = next(m for m in payload["models"] if m["model"] == "gemini-4-neon-high")
+        self.assertTrue(c_row["rateShifted"])
+        self.assertAlmostEqual(c_row["prevRateWeekly"], 1.0, places=3)
+        self.assertAlmostEqual(c_row["rateWeekly"], 2.0, places=3)
+        self.assertAlmostEqual(c_row["estGw"], 9.0, places=3)
+        self.assertFalse(n_row["rateShifted"])
+
+    def test_phantom_reset_and_unconfirmed_tail_guard(self):
+        base_ts = 1795900000.0
+        old_res = {"g5": "2026-12-05T10:00:00Z", "gw": "2026-12-10T07:00:00Z", "c5": "", "cw": ""}
+        new_res = {"g5": "2026-12-05T15:00:00Z", "gw": "2026-12-17T07:00:00Z", "c5": "", "cw": ""}
+
+        # Case A: Single-tick forward phantom reset reverting immediately back to old_res
+        rows_phantom = [
+            {"ts": base_ts + 0.0, "iso": "2026-12-05T12:00:00+08:00", "ok": True, "idleSec": 100.0, "localActive": 0, "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": old_res},
+            {"ts": base_ts + 60.0, "iso": "2026-12-05T12:01:00+08:00", "ok": True, "idleSec": 160.0, "localActive": 0, "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": old_res},
+            {"ts": base_ts + 120.0, "iso": "2026-12-05T12:02:00+08:00", "ok": True, "idleSec": 220.0, "localActive": 0, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "events": ["reset:gw"], "resets": new_res},
+            {"ts": base_ts + 180.0, "iso": "2026-12-05T12:03:00+08:00", "ok": True, "idleSec": 280.0, "localActive": 0, "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": old_res},
+            {"ts": base_ts + 240.0, "iso": "2026-12-05T12:04:00+08:00", "ok": True, "idleSec": 340.0, "localActive": 0, "g5": 0.0, "gw": 10.5, "c5": 0.0, "cw": 0.0, "events": [], "resets": old_res},
+        ]
+        clean_p = self.agy_monitor.clean_monitor_timeline(rows_phantom)
+        self.assertEqual(len(clean_p), 5)
+        self.assertAlmostEqual(clean_p[2]["gw"], 10.0, places=4)
+        self.assertAlmostEqual(clean_p[-1]["gw"], 10.5, places=4)
+        self.assertFalse(any(c["window_resets"]["gw"] for c in clean_p))
+
+        # Case B: Unconfirmed 1-tick tail reset should NOT force-overwrite live_snap; 2-tick confirmed window SHOULD
+        rows_tail = [
+            {"ts": base_ts + 0.0, "iso": "2026-12-05T12:00:00+08:00", "ok": True, "idleSec": 100.0, "localActive": 0, "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": old_res},
+            {"ts": base_ts + 60.0, "iso": "2026-12-05T12:01:00+08:00", "ok": True, "idleSec": 160.0, "localActive": 0, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "events": ["reset:gw"], "resets": new_res},
+        ]
+        clean_unconf = self.agy_monitor.clean_monitor_timeline(rows_tail)
+        self.assertFalse(clean_unconf[-1]["window_confirmed"]["gw"])
+        stale_live = {
+            "source": "ls_rpc",
+            "pools": {
+                "gemini_weekly": {"usedPercent": 10.0, "resetsAt": old_res["gw"]},
+            },
+        }
+        res_unconf = self.dashboard_data._sanitize_live_snap_against_clean(stale_live, clean_unconf)
+        self.assertFalse(res_unconf["pools"]["gemini_weekly"].get("staleReplicaFiltered", False))
+        self.assertAlmostEqual(res_unconf["pools"]["gemini_weekly"]["usedPercent"], 10.0, places=4)
+
+        rows_tail.append(
+            {"ts": base_ts + 120.0, "iso": "2026-12-05T12:02:00+08:00", "ok": True, "idleSec": 220.0, "localActive": 0, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": new_res}
+        )
+        clean_conf = self.agy_monitor.clean_monitor_timeline(rows_tail)
+        self.assertTrue(clean_conf[-1]["window_confirmed"]["gw"])
+        res_conf = self.dashboard_data._sanitize_live_snap_against_clean(stale_live, clean_conf)
+        self.assertTrue(res_conf["pools"]["gemini_weekly"].get("staleReplicaFiltered", False))
+        self.assertAlmostEqual(res_conf["pools"]["gemini_weekly"]["usedPercent"], 0.0, places=4)
+
+    def test_stale_active_lock_recovery_and_backfill_exclude_steps(self):
+        brain_tmp = os.path.join(self.tmp.name, "brain_stale")
+        conv_stale = "stale111-aaaa-bbbb-cccc-ddddeeeeffff"
+        conv_live = "live2222-aaaa-bbbb-cccc-ddddeeeeffff"
+        for cuuid in (conv_stale, conv_live):
+            os.makedirs(os.path.join(brain_tmp, cuuid, ".system_generated", "logs"), exist_ok=True)
+
+        now_ts = time.time()
+        old_ep = now_ts - 4200.0
+        tp_stale = os.path.join(brain_tmp, conv_stale, ".system_generated", "logs", "transcript.jsonl")
+        tp_live = os.path.join(brain_tmp, conv_live, ".system_generated", "logs", "transcript.jsonl")
+        with open(tp_stale, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": datetime.fromtimestamp(old_ep).astimezone().isoformat(timespec="seconds"), "model": "gemini-4-hydrogen-high", "input_tokens": 30000, "cache_read_tokens": 0, "output_tokens": 500}) + "\n")
+            f.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": datetime.fromtimestamp(old_ep + 10.0).astimezone().isoformat(timespec="seconds"), "model": "gemini-4-hydrogen-high", "input_tokens": 40000, "cache_read_tokens": 0, "output_tokens": 800}) + "\n")
+        os.utime(tp_stale, (old_ep, old_ep))
+
+        live_ep = now_ts - 150.0
+        with open(tp_live, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": datetime.fromtimestamp(live_ep).astimezone().isoformat(timespec="seconds"), "model": "gemini-4-hydrogen-high", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 100}) + "\n")
+        os.utime(tp_live, (live_ep, live_ep))
+
+        # Test extract_tokens_by_window exclude_steps
+        summary_excl, steps_excl = self.agy_usage.extract_tokens_by_window(
+            tp_stale, old_ep - 5.0, old_ep + 20.0, exclude_steps={1}
+        )
+        self.assertEqual(summary_excl["input"], 40000)
+        self.assertEqual([s["step"] for s in steps_excl], [2])
+
+        # Stale lock (> 3600s) vs fresh lock (150s)
+        os.makedirs(self.paths.ACTIVE_DIR, exist_ok=True)
+        stale_lock = os.path.join(self.paths.ACTIVE_DIR, f"{conv_stale}.json")
+        live_lock = os.path.join(self.paths.ACTIVE_DIR, f"{conv_live}.json")
+        with open(stale_lock, "w", encoding="utf-8") as f:
+            json.dump({"conversationId": conv_stale, "workspace": "RecoveredWS", "startTs": old_ep - 30.0}, f)
+        os.utime(stale_lock, (old_ep, old_ep))
+        with open(live_lock, "w", encoding="utf-8") as f:
+            json.dump({"conversationId": conv_live, "workspace": "LiveWS", "startTs": live_ep - 10.0}, f)
+        os.utime(live_lock, (live_ep, live_ep))
+
+        res = self.agy_usage.sync_untracked_transcripts(
+            ledger_path=self.paths.LEDGER_PATH,
+            brain_dir=brain_tmp,
+            active_dir=self.paths.ACTIVE_DIR,
+            min_age_sec=90.0,
+            stale_active_sec=3600.0,
+        )
+        self.assertEqual(res["addedTurns"], 1)
+        self.assertEqual(res["addedSteps"], 2)
+        self.assertFalse(os.path.exists(stale_lock))
+        self.assertTrue(os.path.exists(live_lock))
+        rows = self.agy_usage.load_entries(self.paths.LEDGER_PATH)
+        self.assertEqual(rows[0]["workspace"], "RecoveredWS")
+        self.assertEqual(rows[0]["status"], "transcript_only")
+
+    def test_model_sort_toggle_and_claude_bars_in_dashboard(self):
+        self._seed_sample_logs()
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            now_ep = time.time() - 900.0
+            f.write(
+                json.dumps(
+                    {
+                        "ts": now_ep,
+                        "startTs": now_ep - 25.0,
+                        "startIso": datetime.fromtimestamp(now_ep - 25.0).astimezone().isoformat(timespec="seconds"),
+                        "endIso": datetime.fromtimestamp(now_ep).astimezone().isoformat(timespec="seconds"),
+                        "conversationId": "convclaude",
+                        "workspace": "ProjClaude",
+                        "model": "claude-opus-5-5-high",
+                        "appVersion": "0.0.1-old",
+                        "invocations": 1,
+                        "status": "ok",
+                        "tokens": {"input": 10000, "cacheRead": 90000, "output": 2000, "billedSteps": 1},
+                        "pools": {
+                            "gemini_5h": {"start": 0.0, "end": 0.0, "delta": 0.0, "reset": False, "resetsAt": ""},
+                            "gemini_weekly": {"start": 0.0, "end": 0.0, "delta": 0.0, "reset": False, "resetsAt": ""},
+                            "claude_gpt_5h": {"start": 0.0, "end": 1.0, "delta": 1.0, "reset": False, "resetsAt": ""},
+                            "claude_gpt_weekly": {"start": 1.0, "end": 1.25, "delta": 0.25, "reset": False, "resetsAt": ""},
+                        },
+                    }
+                )
+                + "\n"
+            )
+
+        fake_app_ver = {"version": "9.9.9-test", "sinceIso": "2026-12-05T10:00:00", "sinceTs": time.time() - 3600.0}
+        with mock.patch.object(self.dashboard_data, "detect_antigravity_app_version", return_value=fake_app_ver):
+            payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+            summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
+
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.2")
+        self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
+        c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
+        self.assertEqual(c_row["pool"], "claude_gpt")
+        self.assertEqual(c_row["totalTok"], 102000)
+        self.assertIsNone(c_row["hitPct"])
+        self.assertIn("tokSharePct", c_row)
+        self.assertIn("rateShifted", c_row)
+        self.assertIn("hit=-", summary_txt)
+
+        html = self.dashboard_ui.DASHBOARD_HTML
+        for token in ("modelSortGroup", "btnModelSortQuota", "btnModelSortToken", "claude-bar-0", "modelsMetaSub", "ratePrev"):
+            self.assertIn(token, html)
 
 
 if __name__ == "__main__":

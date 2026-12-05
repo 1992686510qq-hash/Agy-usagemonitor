@@ -73,28 +73,47 @@ def is_valid_ok_record(obj):
 
 
 def read_last_ok_record(monitor_log=MONITOR_LOG):
-    """O(1) tail read of monitor.jsonl to find the most recent ok=True snapshot."""
+    """O(1) tail read of monitor.jsonl to find the most recent clean ok=True snapshot."""
     if not os.path.isfile(monitor_log):
         return None
     try:
         size = os.path.getsize(monitor_log)
         if size <= 0:
             return None
-        read_len = min(size, 16384)
+        read_len = min(size, 32768)
         with open(monitor_log, "rb") as f:
             f.seek(size - read_len)
             chunk = f.read(read_len).decode("utf-8", errors="replace")
         lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        ok_rev = []
         for ln in reversed(lines):
             try:
                 obj = json.loads(ln)
                 if isinstance(obj, dict) and obj.get("ok") is True and is_valid_ok_record(obj):
-                    return obj
+                    ok_rev.append(obj)
             except Exception:
                 continue
+        if not ok_rev:
+            return None
+        fallback_ok = ok_rev[0]
+        stale_streak = 0
+        for obj in ok_rev:
+            evs = obj.get("events") or []
+            if any(str(e).startswith("stale_replica:") for e in evs):
+                stale_streak += 1
+            else:
+                break
+        if stale_streak == 0:
+            return fallback_ok
+        MAX_STALE_SKIP = 8
+        if stale_streak >= MAX_STALE_SKIP or stale_streak >= len(ok_rev):
+            return fallback_ok
+        cand = ok_rev[stale_streak]
+        if stale_streak >= 2 and any(str(e).startswith("reset:") for e in (cand.get("events") or [])):
+            return fallback_ok
+        return cand
     except Exception:
         return None
-    return None
 
 
 def probe_antigravity_quota():
@@ -532,6 +551,37 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
     return paired_flags, unmatched_open_gw, unmatched_refund_gw
 
 
+def _is_phantom_reset_candidate(ok_rows, idx, pk, cur_ep, max_ep, lookahead=20):
+    """Return True if a forward/empty reset candidate at `idx` immediately reverts to `<= max_ep`."""
+    n = len(ok_rows)
+    new_cnt = 0
+    old_cnt = 0
+    old_after_last_new = 0
+    end_j = min(n, idx + 1 + lookahead)
+    for j in range(idx + 1, end_j):
+        rj = ok_rows[j]
+        res_j = (rj.get("resets") or {}).get(pk) or ""
+        ep_j = parse_iso_epoch(res_j) if res_j else None
+        v_j = float(rj.get(pk) or 0.0)
+        if cur_ep is not None:
+            is_new = ep_j is not None and ep_j >= cur_ep - 120.0
+            is_old = ep_j is not None and ep_j <= max_ep + 120.0
+        else:
+            is_new = ep_j is None and v_j < 1.0
+            is_old = ep_j is not None and ep_j <= max_ep + 120.0 and v_j > 1.0
+        if is_new:
+            new_cnt += 1
+            old_after_last_new = 0
+        elif is_old:
+            old_cnt += 1
+            old_after_last_new += 1
+    if new_cnt == 0 and old_cnt >= 1:
+        return True
+    if old_after_last_new >= 5 and old_after_last_new > new_cnt:
+        return True
+    return False
+
+
 def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     """
     Build a multi-pass denoised, cross-day continuous monitor timeline over valid `ok=True` rows:
@@ -560,7 +610,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
 
     # Stage A: stale-replica filtering, window splitting, and Pass-1 dip repair
     for pk in pool_keys:
-        win_thresh = 86400.0 if pk in ("gw", "cw") else 1800.0
+        win_thresh = 120.0
         max_ep = None
         retired_ep = None
         kept = []  # (row_idx, ts, val, reset_ep, raw_reset_flag, res_s)
@@ -575,12 +625,17 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                     retired_ep is not None and ep <= retired_ep + 120.0
                 ):
                     continue
+                if max_ep is not None and ep > max_ep + 120.0:
+                    if _is_phantom_reset_candidate(ok_rows, idx, pk, ep, max_ep):
+                        continue
                 if max_ep is None or ep > max_ep:
                     max_ep = ep
                 if retired_ep is not None and ep > retired_ep + 120.0:
                     retired_ep = None
             else:
                 if prev_raw_v is not None and prev_raw_v > 3.0 and cur_v < 1.0 and max_ep is not None:
+                    if _is_phantom_reset_candidate(ok_rows, idx, pk, None, max_ep):
+                        continue
                     retired_ep = max_ep
 
             ev = [str(e) for e in (r.get("events") or [])]
@@ -732,6 +787,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                         for k in range(first_act, b + 1):
                             aligned[k] = max(va, min(aligned[k], vb))
 
+            win_confirmed = (wi == 0 or wn >= 2)
             for i, (orig_idx, ts_val, _raw_v, _ep, ev_reset, res_s) in enumerate(w):
                 cv = aligned[i]
                 is_win_reset = wi > 0 and i == 0
@@ -745,19 +801,21 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                     cd = max(0.0, cv - last_clean_v)
                     gap_sec = max(0.0, ts_val - last_ts) if last_ts is not None else 0.0
 
-                reset_flag = is_win_reset or ev_reset
-                per_pool_data[pk][orig_idx] = (cv, cd, gap_sec, is_win_reset, reset_flag, res_s)
+                reset_flag = is_win_reset
+                per_pool_data[pk][orig_idx] = (cv, cd, gap_sec, is_win_reset, reset_flag, res_s, win_confirmed)
                 last_clean_v = cv
                 last_ts = ts_val
 
         last_carry = 0.0
         last_res_s = ""
+        last_confirmed = True
         for idx in range(n_rows):
             if per_pool_data[pk][idx] is None:
-                per_pool_data[pk][idx] = (last_carry, 0.0, 0.0, False, False, last_res_s)
+                per_pool_data[pk][idx] = (last_carry, 0.0, 0.0, False, False, last_res_s, last_confirmed)
             else:
                 last_carry = per_pool_data[pk][idx][0]
                 last_res_s = per_pool_data[pk][idx][5]
+                last_confirmed = per_pool_data[pk][idx][6]
 
     timeline = []
     for idx, r in enumerate(ok_rows):
@@ -800,6 +858,12 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                     "gw": gw_t[3],
                     "c5": c5_t[3],
                     "cw": cw_t[3],
+                },
+                "window_confirmed": {
+                    "g5": bool(g5_t[6]),
+                    "gw": bool(gw_t[6]),
+                    "c5": bool(c5_t[6]),
+                    "cw": bool(cw_t[6]),
                 },
                 "reset_flags": {
                     "g5": g5_t[4],

@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.2 (2026-12-05)
+
+### Added & Improved
+- **Automatic Model-Rate Regime-Shift Detection & Piecewise Reconciliation (`src/agy_usage.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`)**:
+  - Detects confirmed pricing shifts on the active model regime using consecutive clean/transcript-isolated trailing samples when they systematically diverge (`>= 1.35x` or `<= 0.74x`) from the historical rate, updating the active rate automatically without losing historical consistency.
+  - Propagates `rate_schedules` across `resolve_model_rate`, `row_theoretical_weekly`, `summarize_period`, `_compute_pool_active_and_span`, `compute_display_item_metrics`, `apply_local_token_correction`, `reconcile_shared_pools`, `_build_model_rows`, `_build_recent_rows`, `_build_attribution_buckets`, and `_build_external_bursts`, so turns before the shift keep the historical rate while turns after the shift use the new rate.
+  - Updates `ULTRA_5X_FAMILY_PRIORS` for `gemini-4-carbon` to `2.0%` Weekly / 1M EqIn (`0.5%` on Ultra 20x) while keeping `gemini-pro-orchestrator` at `1.0%` (`0.25%` on Ultra 20x), and displays previous-rate annotations (`(原...)` / `(prev ...)`) in the CLI, summary, and dashboard UI.
+- **Model Usage Sort Toggle & Claude Gradient Styling (`src/dashboard_ui.py`, `src/dashboard_data.py`)**:
+  - Added `By Quota` / `By Tokens` sorting in **Usage & Models** (persisted via `localStorage`), `totalTok` / `tokSharePct` metrics, and distinct color gradients for Claude models.
+- **Cross-Platform App-Version Cache-Hit Scoping (`src/common.py`, `src/hook.py`, `src/agy_usage.py`, `src/dashboard_data.py`)**:
+  - Stamps `appVersion` on new ledger entries and scopes model cache-hit % reporting to the current detected Antigravity client version when available, falling back cleanly on headless or undetected hosts.
+
+### Fixed
+- **Phantom-Reset & Unconfirmed-Tail Protection (`src/agy_monitor.py`, `src/dashboard_data.py`)**:
+  - Unified `clean_monitor_timeline()` window-split threshold to `120s`, added `_is_phantom_reset_candidate()` lookahead so brief forward/empty `resetsAt` glitches that immediately revert to `<= max_ep` are ignored without corrupting subsequent ticks, and stopped counting `ev_reset` on non-reset ticks (`reset_flag = is_win_reset`).
+  - Added `window_confirmed` (`wi == 0 or wn >= 2`) and `_sanitize_live_snap_against_clean()` so unconfirmed single-tick reset tails do not overwrite live snapshots while confirmed windows strip stale replica readings.
+  - Bounded `read_last_ok_record()` tail scans (`32 KiB`, `MAX_STALE_SKIP = 8`) with rollback if consecutive `stale_replica:` events cross a `reset:` boundary.
+- **Stale Active-Lock Recovery & Lossless Backfill (`src/agy_usage.py`)**:
+  - `sync_untracked_transcripts()` now cleans up stale `active/` lock files older than `stale_active_sec` (default `3600s`) once the corresponding workspace/transcript is settled, allowing orphaned turns to recover cleanly.
+  - `extract_tokens_by_window()` supports `exclude_steps` so `run_backfill()` skips step indices already bound to existing turns in multi-turn sessions.
+
 ## v0.2.1 (2026-11-28)
 
 ### Fixed

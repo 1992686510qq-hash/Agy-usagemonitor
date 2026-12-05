@@ -29,9 +29,11 @@ if SRC_DIR not in sys.path:
 
 from common import (
     atomic_write_text,
+    detect_antigravity_app_version,
     disp_width,
     ensure_utf8_stdio,
     fetch_quota_best,
+    is_current_app_version_row,
     pad_l,
     pad_r,
     parse_iso_epoch,
@@ -63,7 +65,8 @@ VALID_RATE_PRESETS = ("none", "ultra_5x", "ultra_20x")
 # and separate Argon buckets). `gemini-4-argon-*` is intentionally omitted here because no
 # verified Ultra empirical samples exist yet; it auto-calibrates on the first clean turn.
 ULTRA_5X_FAMILY_PRIORS = (
-    (("gemini-4-carbon", "gemini-pro-orchestrator"), 1.0),
+    (("gemini-4-carbon",), 2.0),
+    (("gemini-pro-orchestrator",), 1.0),
     (("gemini-4-neon",), 0.5),
     (("gemini-4-hydrogen", "gemini-flash-worker-agy"), 0.25),
 )
@@ -218,43 +221,75 @@ def lookup_preset_model_rate(model_name, rate_preset="none"):
     return None
 
 
-def resolve_model_rate(model_name, weekly_rates, rate_preset="none"):
+def _turn_epoch(r):
+    ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
+    if ep is None:
+        ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
+    return float(ep) if ep is not None else None
+
+
+def resolve_model_rate(model_name, weekly_rates, rate_preset="none", at_ts=None, rate_schedules=None):
     """
     Resolve Weekly % per 1M Equivalent Input rate for `model_name`:
       1. Exact locally calibrated model rate
       2. Same-family locally calibrated sibling fallback
       3. Optional cold-start preset (Ultra 5x / Ultra 20x only)
+    When `at_ts` and `rate_schedules` are supplied and `src_m` has a detected
+    regime shift, returns the rate active at `at_ts` instead of only the latest rate.
     """
     m = str(model_name or "auto").strip()
+    rate_val = None
+    is_est = False
+    src_m = ""
     if m in weekly_rates:
-        return weekly_rates[m], False, m
+        rate_val, is_est, src_m = weekly_rates[m], False, m
+    else:
+        parts = m.split("-")
+        if len(parts) >= 3:
+            fam_prefix = "-".join(parts[:3]) + "-"
+            for tier in ("high", "medium", "xhigh", "low", "lite"):
+                cand = fam_prefix + tier
+                if cand in weekly_rates:
+                    rate_val, is_est, src_m = weekly_rates[cand], True, cand
+                    break
+            if rate_val is None:
+                for k in sorted(weekly_rates.keys()):
+                    if k.startswith(fam_prefix):
+                        rate_val, is_est, src_m = weekly_rates[k], True, k
+                        break
 
-    parts = m.split("-")
-    if len(parts) >= 3:
-        fam_prefix = "-".join(parts[:3]) + "-"
-        for tier in ("high", "medium", "xhigh", "low", "lite"):
-            cand = fam_prefix + tier
-            if cand in weekly_rates:
-                return weekly_rates[cand], True, cand
-        for k in sorted(weekly_rates.keys()):
-            if k.startswith(fam_prefix):
-                return weekly_rates[k], True, k
+    if rate_val is None:
+        prior = lookup_preset_model_rate(m, rate_preset=rate_preset)
+        if prior is not None:
+            return prior, True, f"preset:{rate_preset}"
+        return None, False, ""
 
-    prior = lookup_preset_model_rate(m, rate_preset=rate_preset)
-    if prior is not None:
-        return prior, True, f"preset:{rate_preset}"
+    if at_ts is not None and rate_schedules and src_m in rate_schedules:
+        segs = (rate_schedules[src_m] or {}).get("segments") or ()
+        if segs:
+            t_val = float(at_ts)
+            chosen = segs[0][1]
+            for seg_ts, seg_rate in segs:
+                if t_val >= float(seg_ts) - 1e-6:
+                    chosen = seg_rate
+                else:
+                    break
+            return chosen, is_est, src_m
 
-    return None, False, ""
+    return rate_val, is_est, src_m
 
 
-def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none"):
+def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none", rate_schedules=None):
     """Return `(theoretical_weekly_pct, is_estimated, source_model)` for a ledger turn."""
+    at_ts = _turn_epoch(r) if rate_schedules else None
     by_m = split_turn_steps_by_model(r)
     if by_m:
         total_val = 0.0
         any_est = False
         for m_i, tok_m in by_m.items():
-            w_rate, is_est, _ = resolve_model_rate(m_i, weekly_rates, rate_preset=rate_preset)
+            w_rate, is_est, _ = resolve_model_rate(
+                m_i, weekly_rates, rate_preset=rate_preset, at_ts=at_ts, rate_schedules=rate_schedules
+            )
             if w_rate is None:
                 return None, False, ""
             total_val += eq_input_1m(tok_m) * w_rate
@@ -268,14 +303,18 @@ def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none"):
         return total_val, any_est, src
 
     m = str(r.get("model") or "auto")
-    w_rate, is_est, src_m = resolve_model_rate(m, weekly_rates, rate_preset=rate_preset)
+    w_rate, is_est, src_m = resolve_model_rate(
+        m, weekly_rates, rate_preset=rate_preset, at_ts=at_ts, rate_schedules=rate_schedules
+    )
     if w_rate is None:
         return None, False, ""
     return eq_input_1m(r.get("tokens") or {}) * w_rate, is_est, src_m
 
 
-def row_theoretical_weekly(r, weekly_rates, rate_preset="none"):
-    val, _, _ = row_theoretical_weekly_info(r, weekly_rates, rate_preset=rate_preset)
+def row_theoretical_weekly(r, weekly_rates, rate_preset="none", rate_schedules=None):
+    val, _, _ = row_theoretical_weekly_info(
+        r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+    )
     return val
 
 
@@ -392,7 +431,7 @@ def load_entries(ledger_path=LEDGER_PATH):
     return rows
 
 
-def extract_tokens_by_window(transcript_path, start_epoch, end_epoch):
+def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_steps=None):
     if not transcript_path or not os.path.isfile(transcript_path):
         return None, []
     min_ep = float(start_epoch) - 2.5
@@ -418,12 +457,11 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch):
                 if step_idx is None:
                     continue
                 step_idx = int(step_idx)
-                if step_idx in seen:
+                if step_idx in seen or (exclude_steps and step_idx in exclude_steps):
                     continue
                 c_ep = parse_iso_epoch(obj.get("created_at"))
                 if c_ep is None or c_ep < min_ep or c_ep > max_ep:
                     continue
-                seen.add(step_idx)
 
                 if str(obj.get("status") or "").upper() == "ERROR" or bool(obj.get("error")):
                     error_steps += 1
@@ -441,6 +479,7 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch):
                 out_t = int(obj.get("output_tokens") or 0)
                 if in_t <= 0 and cr_t <= 0 and out_t <= 0:
                     continue
+                seen.add(step_idx)
                 step_rec = {
                     "step": step_idx,
                     "at": str(obj.get("created_at") or ""),
@@ -776,6 +815,7 @@ def sync_untracked_transcripts(
     active_dir=ACTIVE_DIR,
     min_age_sec=90.0,
     now_ts=None,
+    stale_active_sec=3600.0,
 ):
     """
     Discover settled untracked turns (e.g., subagents, swarms, interrupted turns, Hook-OFF)
@@ -787,24 +827,67 @@ def sync_untracked_transcripts(
 
     cur_ts = float(now_ts) if now_ts is not None else time.time()
     active_ids = set()
+    stale_ws_map = {}
     if active_dir and os.path.isdir(active_dir):
         try:
             for fname in os.listdir(active_dir):
                 if not fname.endswith(".json"):
                     continue
                 stem = fname[:-5]
-                if stem:
-                    active_ids.add(stem)
-                    active_ids.add(stem[:8])
+                af_path = os.path.join(active_dir, fname)
+                af_mtime = 0.0
                 try:
-                    with open(os.path.join(active_dir, fname), "r", encoding="utf-8") as af:
-                        rec = json.load(af)
+                    af_mtime = os.path.getmtime(af_path)
+                except OSError:
+                    af_mtime = cur_ts
+                rec = {}
+                cid = ""
+                rec_ws = ""
+                start_ts = 0.0
+                try:
+                    with open(af_path, "r", encoding="utf-8") as af:
+                        rec = json.load(af) or {}
                     cid = str(rec.get("conversationId") or "").strip()
-                    if cid:
-                        active_ids.add(cid)
-                        active_ids.add(cid[:8])
+                    rec_ws = str(rec.get("workspace") or "").strip()
+                    start_ts = float(rec.get("startTs") or 0.0)
                 except Exception:
-                    continue
+                    pass
+
+                last_act_ts = max(af_mtime, start_ts)
+                is_stale_file = (
+                    stale_active_sec is not None
+                    and (cur_ts - last_act_ts) >= float(stale_active_sec)
+                )
+                if is_stale_file:
+                    tp_cand = str(rec.get("transcriptPath") or "").strip()
+                    if tp_cand.endswith("transcript_full.jsonl"):
+                        compact_cand = tp_cand[: -len("transcript_full.jsonl")] + "transcript.jsonl"
+                        if os.path.isfile(compact_cand):
+                            tp_cand = compact_cand
+                    if (not tp_cand or not os.path.isfile(tp_cand)) and (cid or stem):
+                        tp_cand = os.path.join(
+                            brain_dir, cid or stem, ".system_generated", "logs", "transcript.jsonl"
+                        )
+                    tr_is_stale = True
+                    if tp_cand and os.path.isfile(tp_cand):
+                        try:
+                            tr_is_stale = (cur_ts - os.path.getmtime(tp_cand)) >= float(stale_active_sec)
+                        except OSError:
+                            tr_is_stale = False
+                    if tr_is_stale:
+                        if rec_ws and rec_ws != "-":
+                            for k_id in (stem, stem[:8], cid, cid[:8]):
+                                if k_id:
+                                    stale_ws_map[k_id] = rec_ws
+                        try:
+                            os.unlink(af_path)
+                        except OSError:
+                            pass
+                        continue
+
+                for k_id in (stem, stem[:8], cid, cid[:8]):
+                    if k_id:
+                        active_ids.add(k_id)
         except OSError:
             pass
 
@@ -834,7 +917,13 @@ def sync_untracked_transcripts(
         rec_steps.update(rec_steps_map.get(conv_uuid, ()))
         rec_steps.update(rec_steps_map.get(conv_uuid[:8], ()))
         rec_wins = list(rec_wins_map.get(conv_uuid, ())) + list(rec_wins_map.get(conv_uuid[:8], ()))
-        ws = ws_map.get(conv_uuid) or ws_map.get(conv_uuid[:8]) or "-"
+        ws = (
+            ws_map.get(conv_uuid)
+            or ws_map.get(conv_uuid[:8])
+            or stale_ws_map.get(conv_uuid)
+            or stale_ws_map.get(conv_uuid[:8])
+            or "-"
+        )
         candidate_entries.extend(
             _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, ws)
         )
@@ -912,6 +1001,7 @@ def run_backfill():
                 brain_map.setdefault(name[:8], []).append((name, tp))
 
     rows = load_entries()
+    rec_steps_map, _, _ = _collect_recorded_index(rows)
     updated = 0
     enriched = 0
     already = 0
@@ -961,7 +1051,8 @@ def run_backfill():
         matched_steps = []
         matched_uuid = ""
         for full_uuid, tp in candidates:
-            s_obj, st_list = extract_tokens_by_window(tp, start_ep, end_ep)
+            excl = set(rec_steps_map.get(full_uuid, ())) | set(rec_steps_map.get(short_id, ()))
+            s_obj, st_list = extract_tokens_by_window(tp, start_ep, end_ep, exclude_steps=excl)
             if s_obj and s_obj["billedSteps"] > 0:
                 matched_summary = s_obj
                 matched_steps = st_list
@@ -973,6 +1064,11 @@ def run_backfill():
             r["conversationUuid"] = matched_uuid
             r["tokens"] = matched_summary
             r["tokenSteps"] = matched_steps
+            for st_item in matched_steps:
+                if isinstance(st_item, dict) and st_item.get("step") is not None:
+                    s_num = int(st_item["step"])
+                    rec_steps_map.setdefault(matched_uuid, set()).add(s_num)
+                    rec_steps_map.setdefault(short_id, set()).add(s_num)
             updated += 1
         else:
             unmatched += 1
@@ -1257,16 +1353,183 @@ def _is_quiet_golden_interval(
     return True
 
 
+def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w):
+    """
+    Collect high-confidence golden samples from isolated `transcript_only` turns using
+    1-minute monitor plateaus (requires >=2 flat pre-ticks and >=3 flat post-ticks).
+    """
+    if not mon_ts or not mon_ok or not rows:
+        return {}
+
+    intervals_by_pool = {False: [], True: []}
+    for i, r in enumerate(rows):
+        st = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
+        et = r.get("ts") or parse_iso_epoch(r.get("endIso")) or st
+        if st is None or et is None:
+            continue
+        by_m = split_turn_steps_by_model(r)
+        models_in_row = list(by_m.keys()) if by_m else [str(r.get("model") or "auto")]
+        for is_3p in {is_third_party_model(mk) for mk in models_in_row}:
+            intervals_by_pool[is_3p].append((float(st), float(et), i))
+
+    collected = {}
+    for idx, r in enumerate(rows):
+        if r.get("status") != "transcript_only":
+            continue
+        tok = r.get("tokens") or {}
+        if int(tok.get("searchWebCalls") or 0) > 0 or int(tok.get("errorSteps") or 0) > 0:
+            continue
+        eq1m = eq_input_1m(tok)
+        if eq1m < 0.005:
+            continue
+        by_m = split_turn_steps_by_model(r)
+        if by_m is not None and len(by_m) >= 2:
+            continue
+        m = next(iter(by_m.keys())) if (by_m and len(by_m) == 1) else str(r.get("model") or "auto")
+        if not m or m == "auto":
+            continue
+        is_3p = is_third_party_model(m)
+        s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
+        e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
+        if s_ep is None or e_ep is None:
+            continue
+        s_ep = float(s_ep)
+        e_ep = float(e_ep)
+        if any(
+            i != idx and ts_e >= s_ep - 90.0 and ts_s <= e_ep + 180.0
+            for ts_s, ts_e, i in intervals_by_pool[is_3p]
+        ):
+            continue
+
+        bi = bisect.bisect_right(mon_ts, s_ep - 1.0) - 1
+        ai = bisect.bisect_left(mon_ts, e_ep + 1.0)
+        if bi < 1 or ai + 2 >= len(mon_ok):
+            continue
+        mb0, mb1 = mon_ok[bi - 1], mon_ok[bi]
+        ma0, ma1, ma2 = mon_ok[ai], mon_ok[ai + 1], mon_ok[ai + 2]
+        if (s_ep - float(mb1["ts"])) > 180.0 or (float(ma0["ts"]) - e_ep) > 180.0:
+            continue
+        if (float(mb1["ts"]) - float(mb0["ts"])) > 180.0 or (float(ma2["ts"]) - float(ma0["ts"])) > 300.0:
+            continue
+
+        k5, kw = ("c5", "cw") if is_3p else ("g5", "gw")
+        if any(x.get(kw) is None for x in (mb0, mb1, ma0, ma1, ma2)):
+            continue
+        r_pre = ((mb1.get("resets") or {}).get(kw)) or ""
+        r_post = ((ma0.get("resets") or {}).get(kw)) or ""
+        if r_pre != r_post:
+            continue
+        if any(
+            any("reset" in str(ev) or "stale" in str(ev) for ev in (x.get("events") or []))
+            for x in (mb0, mb1, ma0, ma1, ma2)
+        ):
+            continue
+        pre_w0, pre_w1 = float(mb0[kw]), float(mb1[kw])
+        post_ws = (float(ma0[kw]), float(ma1[kw]), float(ma2[kw]))
+        if abs(pre_w0 - pre_w1) >= 1e-4 or (max(post_ws) - min(post_ws)) >= 1e-4:
+            continue
+        dw = float(ma0[kw]) - pre_w1
+        if dw <= 0.0:
+            continue
+
+        if is_3p:
+            val = dw / eq1m
+        else:
+            if any(x.get(k5) is None for x in (mb0, mb1, ma0, ma1, ma2)):
+                continue
+            pre_50, pre_51 = float(mb0[k5]), float(mb1[k5])
+            post_5s = (float(ma0[k5]), float(ma1[k5]), float(ma2[k5]))
+            if abs(pre_50 - pre_51) >= 1e-4 or (max(post_5s) - min(post_5s)) >= 1e-4:
+                continue
+            d5 = float(ma0[k5]) - pre_51
+            if d5 <= 0.0 or abs((d5 / dw) - gem_ratio) / gem_ratio > 0.015:
+                continue
+            val = (d5 * gem_5h_to_w) / eq1m
+
+        collected.setdefault(m, []).append((s_ep, val))
+    return collected
+
+
+def _detect_rate_regime_shift(samples):
+    """
+    Detect an unannounced regime step change in timestamped calibration samples
+    `[(ts, val, is_golden), ...]`. Returns schedule metadata dict or None.
+    """
+    pts = sorted(samples, key=lambda x: x[0])
+    n = len(pts)
+    if n < 4:
+        return None
+
+    best = None
+    for k in range(2, n - 1):
+        head = pts[:k]
+        tail = pts[k:]
+        h_vals = [x[1] for x in head]
+        t_vals = [x[1] for x in tail]
+        h_g = [x[1] for x in head if x[2]]
+        t_g = [x[1] for x in tail if x[2]]
+        h_med = _robust_median(h_g if len(h_g) >= 2 else h_vals)
+        t_med = _robust_median(t_g if len(t_g) >= 2 else t_vals)
+        if not h_med or not t_med or h_med <= 1e-6 or t_med <= 1e-6:
+            continue
+        ratio = t_med / h_med
+        if not (ratio >= 1.35 or ratio <= 1.0 / 1.35):
+            continue
+
+        tol_t = max(0.10 * t_med, 0.005)
+        tol_h = max(0.15 * h_med, 0.005)
+        tol_h_tight = max(0.12 * h_med, 0.005)
+        t_inliers = [v for v in t_vals if abs(v - t_med) <= tol_t]
+        h_inliers = [v for v in h_vals if abs(v - h_med) <= tol_h_tight]
+        if len(t_inliers) < 2 or (len(t_inliers) / len(t_vals)) < 0.75:
+            continue
+        if len(h_inliers) < 2 or (len(h_inliers) / len(h_vals)) < 0.60:
+            continue
+        if abs(t_vals[0] - t_med) > tol_t or abs(t_vals[-1] - t_med) > tol_t:
+            continue
+        if any(abs(v - h_med) <= tol_h for v in t_vals):
+            continue
+        if not t_g and len(t_inliers) < 3:
+            continue
+
+        err = sum(min(abs(v - h_med) / h_med, 1.0) for v in h_vals) + sum(
+            min(abs(v - t_med) / t_med, 1.0) for v in t_vals
+        )
+        if best is None or err < best[0]:
+            best = (err, k, head, tail, h_med, t_med, t_g, t_vals)
+
+    if best is None:
+        return None
+    _, _k, _head, tail, h_med, t_med, t_g, t_vals = best
+    shift_ts = float(tail[0][0])
+    return {
+        "prevRate": h_med,
+        "newRate": t_med,
+        "shiftTs": shift_ts,
+        "shiftIso": datetime.fromtimestamp(shift_ts).strftime("%Y-%m-%d %H:%M"),
+        "segments": ((0.0, h_med), (shift_ts, t_med)),
+        "activeSamples": list(t_g if len(t_g) >= 2 else t_vals),
+    }
+
+
 def calibrate_weekly_model_rates(
-    rows, overlapping_indices, all_clusters, monitor_rows=None, clean_rows=None, gem_ratio=None
+    rows,
+    overlapping_indices,
+    all_clusters,
+    monitor_rows=None,
+    clean_rows=None,
+    gem_ratio=None,
+    return_schedules=False,
 ):
     """
     Calibrate Weekly % per 1M Equivalent Input per model:
       - Uses dynamically inferred 5h:Weekly ratio (`estimate_five_h_ratio`) when 5h pool exists,
         preserving 4x precision while generalizing beyond AI Ultra (4:1).
       - Falls back cleanly to weekly-only delta when 5h pool is absent.
-      - Prefers quiet-window golden samples (`monitor_rows`) + MAD outlier filtering +
-        Pass-2 residual solver for clean mixed-model turns.
+      - Prefers quiet-window golden samples (`monitor_rows`), supplements with isolated
+        `transcript_only` monitor-verified samples, detects mid-history regime shifts
+        (returning piecewise rate schedules when `return_schedules=True`), and runs Pass-2
+        residual solver for clean mixed-model turns.
     """
     if gem_ratio is None:
         gem_ratio, _, _ = estimate_five_h_ratio(
@@ -1314,6 +1577,7 @@ def calibrate_weekly_model_rates(
         pools = r.get("pools") or {}
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
+        sample_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
 
         if is_third_party_model(m):
             p5 = pools.get("claude_gpt_5h") or {}
@@ -1324,13 +1588,13 @@ def calibrate_weekly_model_rates(
             if dw < 0.0:
                 continue
             val = dw / eq1m
-            regular_samples.setdefault(m, []).append(val)
+            regular_samples.setdefault(m, []).append((sample_ts, val))
             weekly_only = p5.get("start") is None
             if _is_quiet_golden_interval(
                 s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
                 mon_ts, mon_ok, is_3p=True, weekly_only=weekly_only
             ):
-                golden_samples.setdefault(m, []).append(val)
+                golden_samples.setdefault(m, []).append((sample_ts, val))
         else:
             p5 = pools.get("gemini_5h") or {}
             pw = pools.get("gemini_weekly") or {}
@@ -1349,22 +1613,22 @@ def calibrate_weekly_model_rates(
                 if dw > 0.0 and abs((d5 / dw) - gem_ratio) / gem_ratio > 0.05:
                     continue
                 val = (d5 * gem_5h_to_w) / eq1m
-                regular_samples.setdefault(m, []).append(val)
+                regular_samples.setdefault(m, []).append((sample_ts, val))
                 if (dw <= 0.0 or abs((d5 / dw) - gem_ratio) / gem_ratio <= 0.015) and _is_quiet_golden_interval(
                     s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
                     mon_ts, mon_ok, is_3p=False, weekly_only=False
                 ):
-                    golden_samples.setdefault(m, []).append(val)
+                    golden_samples.setdefault(m, []).append((sample_ts, val))
             else:
                 if dw < 0.0:
                     continue
                 val = dw / eq1m
-                regular_samples.setdefault(m, []).append(val)
+                regular_samples.setdefault(m, []).append((sample_ts, val))
                 if _is_quiet_golden_interval(
                     s_ep, e_ep, pw.get("start"), pw.get("end"), None, None,
                     mon_ts, mon_ok, is_3p=False, weekly_only=True
                 ):
-                    golden_samples.setdefault(m, []).append(val)
+                    golden_samples.setdefault(m, []).append((sample_ts, val))
 
     for s_ep, e_ep, items in all_clusters:
         if len(items) < 2:
@@ -1435,37 +1699,69 @@ def calibrate_weekly_model_rates(
             s_5h = e_5h = None
             c_d5 = None
 
+        c_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
         if is_3p_m:
             val = c_dw / cluster_eq1m
-            regular_samples.setdefault(m, []).append(val)
+            regular_samples.setdefault(m, []).append((c_ts, val))
             if _is_quiet_golden_interval(
                 s_ep, e_ep, s_wk, e_wk, s_5h, e_5h, mon_ts, mon_ok, is_3p=True, weekly_only=(not has_5h)
             ):
-                golden_samples.setdefault(m, []).append(val)
+                golden_samples.setdefault(m, []).append((c_ts, val))
         elif has_5h:
             if c_d5 == 0.0 and c_dw != 0.0:
                 continue
             if c_d5 > 0.0 and (c_dw <= 0.0 or abs((c_d5 / c_dw) - gem_ratio) / gem_ratio > 0.05):
                 continue
             val = (c_d5 * gem_5h_to_w) / cluster_eq1m
-            regular_samples.setdefault(m, []).append(val)
+            regular_samples.setdefault(m, []).append((c_ts, val))
             if (c_dw <= 0.0 or abs((c_d5 / c_dw) - gem_ratio) / gem_ratio <= 0.015) and _is_quiet_golden_interval(
                 s_ep, e_ep, s_wk, e_wk, s_5h, e_5h, mon_ts, mon_ok, is_3p=False, weekly_only=False
             ):
-                golden_samples.setdefault(m, []).append(val)
+                golden_samples.setdefault(m, []).append((c_ts, val))
         else:
             val = c_dw / cluster_eq1m
-            regular_samples.setdefault(m, []).append(val)
+            regular_samples.setdefault(m, []).append((c_ts, val))
             if _is_quiet_golden_interval(
                 s_ep, e_ep, s_wk, e_wk, None, None, mon_ts, mon_ok, is_3p=False, weekly_only=True
             ):
-                golden_samples.setdefault(m, []).append(val)
+                golden_samples.setdefault(m, []).append((c_ts, val))
+
+    # Merge isolated monitor-verified transcript_only golden samples when hook data is missing
+    if mon_ok:
+        ts_golden = _collect_isolated_transcript_golden_samples(
+            rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w
+        )
+        for m, pts in ts_golden.items():
+            regular_samples.setdefault(m, []).extend(pts)
+            golden_samples.setdefault(m, []).extend(pts)
 
     rates_weekly = {}
     selected_samples = {}
+    rate_schedules = {}
     for m in sorted(set(regular_samples.keys()) | set(golden_samples.keys())):
-        g_vals = golden_samples.get(m, [])
-        r_vals = regular_samples.get(m, [])
+        g_pairs = golden_samples.get(m, [])
+        r_pairs = regular_samples.get(m, [])
+        g_set = set(g_pairs)
+        combined = []
+        seen_pairs = set()
+        for pt in r_pairs:
+            if pt not in seen_pairs:
+                seen_pairs.add(pt)
+                combined.append((pt[0], pt[1], pt in g_set))
+        for pt in g_pairs:
+            if pt not in seen_pairs:
+                seen_pairs.add(pt)
+                combined.append((pt[0], pt[1], True))
+
+        shift = _detect_rate_regime_shift(combined)
+        if shift is not None:
+            rates_weekly[m] = shift["newRate"]
+            selected_samples[m] = shift["activeSamples"]
+            rate_schedules[m] = shift
+            continue
+
+        g_vals = [pt[1] for pt in g_pairs]
+        r_vals = [pt[1] for pt in r_pairs]
         chosen = g_vals if (len(g_vals) >= 2 or (len(g_vals) == 1 and len(r_vals) <= 2)) else r_vals
         if chosen:
             selected_samples[m] = chosen
@@ -1482,11 +1778,20 @@ def calibrate_weekly_model_rates(
         eq_u = eq_input_1m(by_m[mu])
         if eq_u < 0.02:
             continue
-        known_est = sum(eq_input_1m(by_m[mk]) * rates_weekly[mk] for mk in by_m if mk != mu)
 
         pools = r.get("pools") or {}
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
+        mix_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
+        known_est = 0.0
+        for mk in by_m:
+            if mk == mu:
+                continue
+            r_mk, _, _ = resolve_model_rate(
+                mk, rates_weekly, at_ts=mix_ts, rate_schedules=rate_schedules
+            )
+            known_est += eq_input_1m(by_m[mk]) * float(r_mk or 0.0)
+
         if is_third_party_model(mu):
             p5 = pools.get("claude_gpt_5h") or {}
             pw = pools.get("claude_gpt_weekly") or {}
@@ -1549,6 +1854,8 @@ def calibrate_weekly_model_rates(
             selected_samples[mu] = chosen
             rates_weekly[mu] = _robust_median(chosen)
 
+    if return_schedules:
+        return rates_weekly, selected_samples, rate_schedules
     return rates_weekly, selected_samples
 
 
@@ -1584,7 +1891,13 @@ def turn_measured_weekly_delta(r, five_h_to_weekly=FIVE_H_TO_WEEKLY):
 
 
 def _compute_pool_active_and_span(
-    valid_items, pool_key, weekly_rates, model_filter=None, five_h_to_weekly=FIVE_H_TO_WEEKLY, rate_preset="none"
+    valid_items,
+    pool_key,
+    weekly_rates,
+    model_filter=None,
+    five_h_to_weekly=FIVE_H_TO_WEEKLY,
+    rate_preset="none",
+    rate_schedules=None,
 ):
     """Compute `(active_delta, span_delta)` for a weekly pool (`gemini_weekly` or `claude_gpt_weekly`)."""
     win_bounds = {}
@@ -1640,7 +1953,9 @@ def _compute_pool_active_and_span(
         s5_clean, e5_clean, ep5_set = [], [], set()
 
         for r in c_rows:
-            r_est = row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset)
+            r_est = row_theoretical_weekly(
+                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
             if r_est is not None:
                 c_est += r_est
 
@@ -1711,7 +2026,15 @@ def _compute_pool_active_and_span(
     return active_val, span_val
 
 
-def summarize_period(rows, since_dt, weekly_rates, until_dt=None, five_h_to_weekly=FIVE_H_TO_WEEKLY, rate_preset="none"):
+def summarize_period(
+    rows,
+    since_dt,
+    weekly_rates,
+    until_dt=None,
+    five_h_to_weekly=FIVE_H_TO_WEEKLY,
+    rate_preset="none",
+    rate_schedules=None,
+):
     turns = 0
     steps = 0
     cg_turns = 0
@@ -1754,7 +2077,9 @@ def summarize_period(rows, since_dt, weekly_rates, until_dt=None, five_h_to_week
         cr_tok += int(tok.get("cacheRead") or 0)
         out_tok += int(tok.get("output") or 0)
 
-        r_est, is_est_fb, _ = row_theoretical_weekly_info(r, weekly_rates, rate_preset=rate_preset)
+        r_est, is_est_fb, _ = row_theoretical_weekly_info(
+            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
         if r_est is not None:
             if is_est_fb:
                 has_fallback_est = True
@@ -1774,6 +2099,7 @@ def summarize_period(rows, since_dt, weekly_rates, until_dt=None, five_h_to_week
         model_filter=lambda r: not is_third_party_model(r.get("model")),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
     active_cw, span_cw = _compute_pool_active_and_span(
         valid_items,
@@ -1782,6 +2108,7 @@ def summarize_period(rows, since_dt, weekly_rates, until_dt=None, five_h_to_week
         model_filter=lambda r: is_third_party_model(r.get("model")),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
 
     return {
@@ -1804,11 +2131,15 @@ def summarize_period(rows, since_dt, weekly_rates, until_dt=None, five_h_to_week
     }
 
 
-def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
+def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rate_schedules=None):
+    app_ver_info = detect_antigravity_app_version()
+    cur_ver = app_ver_info.get("version") or ""
     by_model = {}
     for r in rows:
         if r.get("status") == "long_gap":
             continue
+        is_cur_ver = is_current_app_version_row(r, app_ver_info)
+        r_ts = _turn_epoch(r) if rate_schedules else None
         hook_m = str(r.get("model") or "auto")
         by_m = split_turn_steps_by_model(r)
         if by_m:
@@ -1816,7 +2147,10 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
             for m_k, tok_m in by_m.items():
                 gm = by_model.setdefault(
                     m_k,
-                    {"turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0, "compactions": 0},
+                    {
+                        "turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0,
+                        "cur_in": 0, "cur_cr": 0, "compactions": 0, "est_gw": 0.0,
+                    },
                 )
                 if m_k == turn_target:
                     gm["turns"] += 1
@@ -1824,25 +2158,47 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
                 gm["in"] += tok_m["input"]
                 gm["cr"] += tok_m["cacheRead"]
                 gm["out"] += tok_m["output"]
+                if is_cur_ver:
+                    gm["cur_in"] += tok_m["input"]
+                    gm["cur_cr"] += tok_m["cacheRead"]
                 gm["compactions"] += tok_m["compactions"]
+                step_rate, _, _ = resolve_model_rate(
+                    m_k, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
+                )
+                if step_rate is not None:
+                    gm["est_gw"] += eq_input_1m(tok_m) * step_rate
             continue
 
         g = by_model.setdefault(
             hook_m,
-            {"turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0, "compactions": 0},
+            {
+                "turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0,
+                "cur_in": 0, "cur_cr": 0, "compactions": 0, "est_gw": 0.0,
+            },
         )
         g["turns"] += 1
         g["steps"] += int(r.get("invocations", 1))
         tok = r.get("tokens") or {}
-        g["in"] += int(tok.get("input") or 0)
-        g["cr"] += int(tok.get("cacheRead") or 0)
+        in_t = int(tok.get("input") or 0)
+        cr_t = int(tok.get("cacheRead") or 0)
+        g["in"] += in_t
+        g["cr"] += cr_t
         g["out"] += int(tok.get("output") or 0)
+        if is_cur_ver:
+            g["cur_in"] += in_t
+            g["cur_cr"] += cr_t
         g["compactions"] += int(tok.get("compactions") or 0)
+        turn_rate, _, _ = resolve_model_rate(
+            hook_m, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
+        )
+        if turn_rate is not None:
+            g["est_gw"] += eq_input_1m(tok) * turn_rate
 
     if not by_model:
         return
 
-    print("\n=== 模型单价校准与累计消耗 (权重 In:Cache:Out = 1 : 0.05 : 5) ===")
+    ver_note = f" | 缓存命中仅统计 v{cur_ver}" if cur_ver else ""
+    print(f"\n=== 模型单价校准与累计消耗 (权重 In:Cache:Out = 1 : 0.05 : 5{ver_note}) ===")
     hdr = (
         f"{pad_r('模型', 24)} | {pad_l('轮/步', 8)} | {pad_l('未缓存 In', 9)} | "
         f"{pad_l('缓存 Cache (命中率)', 19)} | {pad_l('输出 Out', 8)} | "
@@ -1856,6 +2212,8 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
     tot_in = 0
     tot_cr = 0
     tot_out = 0
+    tot_cur_in = 0
+    tot_cur_cr = 0
     tot_gw = 0.0
 
     for m in sorted(by_model.keys()):
@@ -1865,24 +2223,34 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
         tot_in += g["in"]
         tot_cr += g["cr"]
         tot_out += g["out"]
+        tot_cur_in += g["cur_in"]
+        tot_cur_cr += g["cur_cr"]
 
         tot_prompt = g["in"] + g["cr"]
-        hit_pct = (100.0 * g["cr"] / tot_prompt) if tot_prompt > 0 else 0.0
-        cache_str = f"{fmt_tok(g['cr'])} ({hit_pct:4.1f}%)" if tot_prompt > 0 else "-"
+        cur_prompt = g["cur_in"] + g["cur_cr"]
+        if cur_prompt > 0:
+            hit_pct = 100.0 * g["cur_cr"] / cur_prompt
+            cache_str = f"{fmt_tok(g['cr'])} ({hit_pct:4.1f}%)"
+        elif tot_prompt > 0:
+            cache_str = f"{fmt_tok(g['cr'])} (  -  )"
+        else:
+            cache_str = "-"
         w_rate, is_est_fb, _src_m = resolve_model_rate(m, weekly_rates, rate_preset=rate_preset)
         n_clean = len(model_samples.get(m, []))
+        shifted_info = (rate_schedules or {}).get(_src_m) if (not str(_src_m).startswith("preset:")) else None
         if w_rate is not None and str(_src_m).startswith("preset:"):
             rate_str = f"{w_rate:6.4f}%* (预设)"
         elif w_rate is not None and is_est_fb:
             rate_str = f"{w_rate:6.4f}%* (估)"
+        elif w_rate is not None and shifted_info:
+            rate_str = f"{w_rate:6.4f}%↑(原{shifted_info['prevRate']:.2f})"
         elif w_rate is not None:
             rate_str = f"{w_rate:6.4f}% (n={n_clean})"
         else:
             rate_str = "待采集"
-        eq_m = (W_INPUT * g["in"] + W_CACHE * g["cr"] + W_OUTPUT * g["out"]) / 1_000_000.0
 
         if w_rate is not None and (tot_prompt + g["out"]) > 0:
-            m_gw = eq_m * w_rate
+            m_gw = g["est_gw"]
             if not is_third_party_model(m):
                 tot_gw += m_gw
             est_gw = f"{m_gw:10.4f}%*" if is_est_fb else f"{m_gw:11.4f}%"
@@ -1898,8 +2266,14 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none"):
 
     print("-" * disp_width(hdr))
     all_prompt = tot_in + tot_cr
-    all_hit = (100.0 * tot_cr / all_prompt) if all_prompt > 0 else 0.0
-    all_cache_str = f"{fmt_tok(tot_cr)} ({all_hit:4.1f}%)" if all_prompt > 0 else "-"
+    cur_all_prompt = tot_cur_in + tot_cur_cr
+    if cur_all_prompt > 0:
+        all_hit = 100.0 * tot_cur_cr / cur_all_prompt
+        all_cache_str = f"{fmt_tok(tot_cr)} ({all_hit:4.1f}%)"
+    elif all_prompt > 0:
+        all_cache_str = f"{fmt_tok(tot_cr)} (  -  )"
+    else:
+        all_cache_str = "-"
     all_ts = f"{tot_turns}/{tot_steps}"
     print(
         f"{pad_r('合计 (账本本机总计)', 24)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
@@ -1945,7 +2319,9 @@ def build_recent_display_items(rows, expand_subagents):
     return items
 
 
-def compute_display_item_metrics(item, overlapping, weekly_rates, five_h_to_weekly=FIVE_H_TO_WEEKLY, rate_preset="none"):
+def compute_display_item_metrics(
+    item, overlapping, weekly_rates, five_h_to_weekly=FIVE_H_TO_WEEKLY, rate_preset="none", rate_schedules=None
+):
     """Compute display metrics (model label, tokens, theoretical %, measured %, status) for a group."""
     grp_rows = item["rows"]
     m_full = item["model"]
@@ -1967,7 +2343,9 @@ def compute_display_item_metrics(item, overlapping, weekly_rates, five_h_to_week
     est_val = None
     est_estimated = False
     if len(grp_rows) == 1:
-        single_est, is_est_fb, _ = row_theoretical_weekly_info(grp_rows[0][1], weekly_rates, rate_preset=rate_preset)
+        single_est, is_est_fb, _ = row_theoretical_weekly_info(
+            grp_rows[0][1], weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
         if billed > 0 and single_est is not None:
             est_val = single_est
             est_estimated = is_est_fb
@@ -1975,7 +2353,13 @@ def compute_display_item_metrics(item, overlapping, weekly_rates, five_h_to_week
         else:
             est_str = "-"
     else:
-        w_rate, is_est_fb, _ = resolve_model_rate(m_full, weekly_rates, rate_preset=rate_preset)
+        w_rate, is_est_fb, _ = resolve_model_rate(
+            m_full,
+            weekly_rates,
+            rate_preset=rate_preset,
+            at_ts=item.get("min_s_ep"),
+            rate_schedules=rate_schedules,
+        )
         eq_m = (W_INPUT * in_t + W_CACHE * cr_t + W_OUTPUT * out_t) / 1_000_000.0
         if billed > 0 and w_rate is not None:
             est_val = eq_m * w_rate
@@ -2075,7 +2459,16 @@ def compute_display_item_metrics(item, overlapping, weekly_rates, five_h_to_week
     }
 
 
-def print_recent_table(rows, overlapping, weekly_rates, recent_n, expand_subagents, five_h_to_weekly=FIVE_H_TO_WEEKLY, rate_preset="none"):
+def print_recent_table(
+    rows,
+    overlapping,
+    weekly_rates,
+    recent_n,
+    expand_subagents,
+    five_h_to_weekly=FIVE_H_TO_WEEKLY,
+    rate_preset="none",
+    rate_schedules=None,
+):
     display_items = build_recent_display_items(rows, expand_subagents)
     shown = display_items[-recent_n:] if recent_n > 0 else []
     if not shown:
@@ -2094,7 +2487,14 @@ def print_recent_table(rows, overlapping, weekly_rates, recent_n, expand_subagen
     for item in shown:
         end_str = (item["endIso"] or "")[:19].replace("T", " ")
         ws = item["workspace"][:10]
-        met = compute_display_item_metrics(item, overlapping, weekly_rates, five_h_to_weekly=five_h_to_weekly, rate_preset=rate_preset)
+        met = compute_display_item_metrics(
+            item,
+            overlapping,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_weekly,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
         print(
             f"{pad_r(end_str, 19)} | {pad_r(ws, 10)} | {pad_r(met['m_disp'], 18)} | "
             f"{pad_l(met['steps'], 4)} | {pad_l(met['tok_str'], 22)} | "
@@ -2171,6 +2571,7 @@ def apply_local_token_correction(
     weekly_rates,
     five_h_to_weekly=FIVE_H_TO_WEEKLY,
     rate_preset="none",
+    rate_schedules=None,
 ):
     """
     Post-usage local-token correction over a denoised monitor timeline (`clean_rows`):
@@ -2281,7 +2682,12 @@ def apply_local_token_correction(
                     )
                 ):
                     local_since = sum(
-                        float(row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset) or 0.0)
+                        float(
+                            row_theoretical_weekly(
+                                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                            )
+                            or 0.0
+                        )
                         for r in (ledger_rows or [])
                         if r.get("status") != "long_gap"
                         and not is_third_party_model(r.get("model"))
@@ -2333,7 +2739,12 @@ def apply_local_token_correction(
                 gw_before = float(seg[p_start - 1]["gw"])
                 t_pre = float(seg[p_start - 1]["ts"])
                 local_since = sum(
-                    float(row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset) or 0.0)
+                    float(
+                        row_theoretical_weekly(
+                            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                        )
+                        or 0.0
+                    )
                     for r in (ledger_rows or [])
                     if r.get("status") != "long_gap"
                     and not is_third_party_model(r.get("model"))
@@ -2421,7 +2832,9 @@ def apply_local_token_correction(
             continue
         s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0)
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
-        est = row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset)
+        est = row_theoretical_weekly(
+            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
         if e_ep > 0.0 and est is not None and est > 0.0:
             gem_turns.append((s_ep, e_ep, float(est)))
     gem_turns.sort()
@@ -2519,6 +2932,7 @@ def reconcile_shared_pools(
     mon_summary=None,
     five_h_to_weekly=None,
     rate_preset="none",
+    rate_schedules=None,
 ):
     """Compute closed-loop shared-pool reconciliation (`localEst` vs `external/groupmates`)."""
     import agy_monitor
@@ -2540,6 +2954,7 @@ def reconcile_shared_pools(
                 weekly_rates or {},
                 five_h_to_weekly=five_h_to_weekly,
                 rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             )
             mon_summary = agy_monitor.summarize_clean_rows(
                 monitor_rows,
@@ -2563,6 +2978,7 @@ def reconcile_shared_pools(
         until_dt=until_dt,
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
     has_mon = len(mon_summary.get("clean_rows") or []) > 0
     live_pools = (live_snap or {}).get("pools") or {}
@@ -2769,8 +3185,14 @@ def main():
         rows, monitor_rows=monitor_rows, pool="gemini", clean_rows=base_clean
     )
     five_h_to_w = 1.0 / gem_ratio
-    weekly_rates, model_samples = calibrate_weekly_model_rates(
-        rows, overlapping, all_clusters, monitor_rows=monitor_rows, clean_rows=base_clean, gem_ratio=gem_ratio
+    weekly_rates, model_samples, rate_schedules = calibrate_weekly_model_rates(
+        rows,
+        overlapping,
+        all_clusters,
+        monitor_rows=monitor_rows,
+        clean_rows=base_clean,
+        gem_ratio=gem_ratio,
+        return_schedules=True,
     )
 
     if not args.live:
@@ -2803,7 +3225,14 @@ def main():
     total_false_resets = 0
     has_fb_any = False
     for label, dt_start in periods:
-        s = summarize_period(rows, dt_start, weekly_rates, five_h_to_weekly=five_h_to_w, rate_preset=rate_preset)
+        s = summarize_period(
+            rows,
+            dt_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
         if label == "当前周 (Current Wk)":
             total_long_gaps = s["long_gap_count"]
             total_false_resets = s["false_reset_count"]
@@ -2836,6 +3265,12 @@ def main():
         notes.append(f"{total_long_gaps} 条跨休眠记录已自动剔除")
     if has_fb_any:
         notes.append("标 * 为同系列兜底或冷启动预设估算（待洁净样本校准）")
+    if rate_schedules:
+        shifted_notes = [
+            f"{short_model(m)} {s['prevRate']:.2f}%->{s['newRate']:.2f}% ({s['shiftIso']})"
+            for m, s in sorted(rate_schedules.items())
+        ]
+        notes.append("自动单价变点: " + ", ".join(shifted_notes))
     if notes:
         print("* 注：" + "；".join(notes) + "。")
 
@@ -2846,7 +3281,12 @@ def main():
             else agy_monitor.clean_monitor_timeline(monitor_rows, five_h_to_weekly=five_h_to_w)
         )
         corrected_all, _ = apply_local_token_correction(
-            raw_clean, rows, weekly_rates, five_h_to_weekly=five_h_to_w, rate_preset=rate_preset
+            raw_clean,
+            rows,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
         mon_sum_gem = agy_monitor.summarize_clean_rows(
             monitor_rows, corrected_all, since_ts=quota_wk_start.timestamp()
@@ -2859,6 +3299,7 @@ def main():
             mon_summary=mon_sum_gem,
             five_h_to_weekly=five_h_to_w,
             rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
         if cg_wk_start == quota_wk_start:
             rec_cg = rec_gem
@@ -2874,16 +3315,26 @@ def main():
                 mon_summary=mon_sum_cg,
                 five_h_to_weekly=five_h_to_w,
                 rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             )
         print_shared_pool_reconciliation(rec_gem, rec_cg)
 
-    print_model_table(rows, weekly_rates, model_samples, rate_preset=rate_preset)
+    print_model_table(
+        rows, weekly_rates, model_samples, rate_preset=rate_preset, rate_schedules=rate_schedules
+    )
 
     if args.models and args.recent == 12 and "--recent" not in sys.argv and "-n" not in sys.argv:
         pass
     elif args.recent > 0:
         print_recent_table(
-            rows, overlapping, weekly_rates, args.recent, args.expand_subagents, five_h_to_weekly=five_h_to_w, rate_preset=rate_preset
+            rows,
+            overlapping,
+            weekly_rates,
+            args.recent,
+            args.expand_subagents,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
 
     if args.steps > 0:

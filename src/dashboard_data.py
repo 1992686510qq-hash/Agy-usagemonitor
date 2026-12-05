@@ -20,7 +20,14 @@ if SRC_DIR not in sys.path:
 from __init__ import __version__
 import agy_monitor
 import agy_usage
-from common import CANONICAL_POOL_ORDER, fetch_quota_best, parse_iso_epoch, parse_local_naive
+from common import (
+    CANONICAL_POOL_ORDER,
+    detect_antigravity_app_version,
+    fetch_quota_best,
+    is_current_app_version_row,
+    parse_iso_epoch,
+    parse_local_naive,
+)
 from paths import DATA_DIR, HOOKS_JSON_PATH, LEDGER_PATH, MONITOR_LOG
 
 DEFAULT_POOL_LABELS = {
@@ -89,12 +96,28 @@ def _clean_monitor_timeline_cached(monitor_log, mon_all, five_h_to_weekly=0.25):
 
 
 def _apply_token_corr_cached(
-    mon_key, ledger_key, raw_clean_all, ledger_rows, weekly_rates, five_h_to_weekly, rate_preset
+    mon_key,
+    ledger_key,
+    raw_clean_all,
+    ledger_rows,
+    weekly_rates,
+    five_h_to_weekly,
+    rate_preset,
+    rate_schedules=None,
 ):
     if not raw_clean_all:
         return [], {"tokenCorrectedGw": 0.0, "pendingPreReservationGw": 0.0}
+    sched_sig = tuple(
+        (
+            k,
+            round(float(v.get("shiftTs") or 0.0), 3),
+            round(float(v.get("prevRate") or 0.0), 6),
+            round(float(v.get("newRate") or 0.0), 6),
+        )
+        for k, v in sorted((rate_schedules or {}).items())
+    )
     cache_key = (
-        (mon_key, ledger_key, round(float(five_h_to_weekly), 6), str(rate_preset or "none"))
+        (mon_key, ledger_key, round(float(five_h_to_weekly), 6), str(rate_preset or "none"), sched_sig)
         if (mon_key is not None and ledger_key is not None)
         else None
     )
@@ -108,6 +131,7 @@ def _apply_token_corr_cached(
         weekly_rates,
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
     if cache_key is not None:
         with _DATA_CACHE_LOCK:
@@ -121,11 +145,20 @@ def _fmt_reset_short(iso_str):
     return dt.strftime("%m-%d %H:%M") if dt else "-"
 
 
-def _build_model_rows(rows, weekly_rates, model_samples, rate_preset="none"):
+def _build_model_rows(
+    rows,
+    weekly_rates,
+    model_samples,
+    rate_preset="none",
+    app_ver_info=None,
+    rate_schedules=None,
+):
     by_model = {}
     for r in rows:
         if r.get("status") == "long_gap":
             continue
+        is_cur_ver = is_current_app_version_row(r, app_ver_info)
+        r_ts = agy_usage._turn_epoch(r)
         hook_m = str(r.get("model") or "auto")
         by_m = agy_usage.split_turn_steps_by_model(r)
         if by_m:
@@ -133,7 +166,10 @@ def _build_model_rows(rows, weekly_rates, model_samples, rate_preset="none"):
             for m_k, tok_m in by_m.items():
                 gm = by_model.setdefault(
                     m_k,
-                    {"turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0},
+                    {
+                        "turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0,
+                        "cur_in": 0, "cur_cr": 0, "cur_steps": 0, "est_gw": 0.0,
+                    },
                 )
                 if m_k == turn_target:
                     gm["turns"] += 1
@@ -141,30 +177,70 @@ def _build_model_rows(rows, weekly_rates, model_samples, rate_preset="none"):
                 gm["in"] += tok_m["input"]
                 gm["cr"] += tok_m["cacheRead"]
                 gm["out"] += tok_m["output"]
+                if is_cur_ver:
+                    gm["cur_in"] += tok_m["input"]
+                    gm["cur_cr"] += tok_m["cacheRead"]
+                    gm["cur_steps"] += tok_m["count"]
+                w_step, _, _ = agy_usage.resolve_model_rate(
+                    m_k, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
+                )
+                if w_step is not None:
+                    eq_step = (
+                        agy_usage.W_INPUT * tok_m["input"]
+                        + agy_usage.W_CACHE * tok_m["cacheRead"]
+                        + agy_usage.W_OUTPUT * tok_m["output"]
+                    ) / 1_000_000.0
+                    gm["est_gw"] += eq_step * w_step
             continue
 
-        g = by_model.setdefault(hook_m, {"turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0})
+        g = by_model.setdefault(
+            hook_m,
+            {
+                "turns": 0, "steps": 0, "in": 0, "cr": 0, "out": 0,
+                "cur_in": 0, "cur_cr": 0, "cur_steps": 0, "est_gw": 0.0,
+            },
+        )
         g["turns"] += 1
-        g["steps"] += int(r.get("invocations", 1))
+        st_cnt = int(r.get("invocations", 1))
+        g["steps"] += st_cnt
         tok = r.get("tokens") or {}
-        g["in"] += int(tok.get("input") or 0)
-        g["cr"] += int(tok.get("cacheRead") or 0)
-        g["out"] += int(tok.get("output") or 0)
+        in_t = int(tok.get("input") or 0)
+        cr_t = int(tok.get("cacheRead") or 0)
+        out_t = int(tok.get("output") or 0)
+        g["in"] += in_t
+        g["cr"] += cr_t
+        g["out"] += out_t
+        if is_cur_ver:
+            g["cur_in"] += in_t
+            g["cur_cr"] += cr_t
+            g["cur_steps"] += st_cnt
+        w_turn, _, _ = agy_usage.resolve_model_rate(
+            hook_m, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
+        )
+        if w_turn is not None:
+            eq_turn = (
+                agy_usage.W_INPUT * in_t
+                + agy_usage.W_CACHE * cr_t
+                + agy_usage.W_OUTPUT * out_t
+            ) / 1_000_000.0
+            g["est_gw"] += eq_turn * w_turn
 
     out = []
     tot_est_all = 0.0
+    tot_tok_all = 0
     for m in sorted(by_model.keys()):
         g = by_model[m]
         tot_prompt = g["in"] + g["cr"]
-        hit_pct = round(100.0 * g["cr"] / tot_prompt, 1) if tot_prompt > 0 else 0.0
-        w_rate, is_est_fb, src_m = agy_usage.resolve_model_rate(m, weekly_rates, rate_preset=rate_preset)
+        tot_tok = tot_prompt + g["out"]
+        tot_tok_all += tot_tok
+        cur_prompt = g["cur_in"] + g["cur_cr"]
+        hit_pct = round(100.0 * g["cur_cr"] / cur_prompt, 1) if cur_prompt > 0 else None
+        w_rate, is_est_fb, src_m = agy_usage.resolve_model_rate(
+            m, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
         n_clean = len(model_samples.get(m, []))
-        eq_m = (
-            agy_usage.W_INPUT * g["in"]
-            + agy_usage.W_CACHE * g["cr"]
-            + agy_usage.W_OUTPUT * g["out"]
-        ) / 1_000_000.0
-        est_gw = round(eq_m * w_rate, 4) if (w_rate is not None and (tot_prompt + g["out"]) > 0) else None
+        shifted_info = (rate_schedules or {}).get(src_m) if (not str(src_m).startswith("preset:")) else None
+        est_gw = round(g["est_gw"], 4) if (w_rate is not None and tot_tok > 0) else None
         if est_gw is not None:
             tot_est_all += est_gw
         if w_rate is None:
@@ -178,16 +254,22 @@ def _build_model_rows(rows, weekly_rates, model_samples, rate_preset="none"):
         out.append(
             {
                 "model": m,
+                "pool": "claude_gpt" if agy_usage.is_third_party_model(m) else "gemini",
                 "turns": g["turns"],
                 "steps": g["steps"],
                 "inTok": g["in"],
                 "crTok": g["cr"],
                 "outTok": g["out"],
+                "totalTok": tot_tok,
                 "hitPct": hit_pct,
+                "cacheVerSteps": g["cur_steps"],
                 "rateWeekly": round(w_rate, 4) if w_rate is not None else None,
                 "estimated": is_est_fb,
                 "rateKind": rate_kind,
                 "rateSource": src_m,
+                "rateShifted": bool(shifted_info),
+                "prevRateWeekly": round(shifted_info["prevRate"], 4) if shifted_info else None,
+                "rateShiftIso": shifted_info.get("shiftIso") if shifted_info else None,
                 "samples": n_clean,
                 "estGw": est_gw,
             }
@@ -195,19 +277,31 @@ def _build_model_rows(rows, weekly_rates, model_samples, rate_preset="none"):
     for row in out:
         ev = row["estGw"]
         row["sharePct"] = round(100.0 * ev / tot_est_all, 1) if (ev is not None and tot_est_all > 1e-6) else 0.0
+        row["tokSharePct"] = round(100.0 * row["totalTok"] / tot_tok_all, 1) if tot_tok_all > 0 else 0.0
     out.sort(key=lambda x: (x["estGw"] is None, -(x["estGw"] or 0.0), -x["turns"]))
     return out
 
 
 def _build_recent_rows(
-    rows, overlapping, weekly_rates, recent_n=25, five_h_to_weekly=agy_usage.FIVE_H_TO_WEEKLY, rate_preset="none"
+    rows,
+    overlapping,
+    weekly_rates,
+    recent_n=25,
+    five_h_to_weekly=agy_usage.FIVE_H_TO_WEEKLY,
+    rate_preset="none",
+    rate_schedules=None,
 ):
     items = agy_usage.build_recent_display_items(rows, expand_subagents=False)
     shown = items[-recent_n:] if recent_n > 0 else []
     result = []
     for item in reversed(shown):
         met = agy_usage.compute_display_item_metrics(
-            item, overlapping, weekly_rates, five_h_to_weekly=five_h_to_weekly, rate_preset=rate_preset
+            item,
+            overlapping,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_weekly,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
         result.append(
             {
@@ -289,7 +383,7 @@ def _downsample_clean_series(clean_rows, max_points=320):
 
 
 def _build_attribution_buckets(
-    window, now_dt, win_start_dt, ledger_rows, clean_rows, weekly_rates, rate_preset="none"
+    window, now_dt, win_start_dt, ledger_rows, clean_rows, weekly_rates, rate_preset="none", rate_schedules=None
 ):
     """Build hourly (`today`/`24h`) or daily (`7d`) stacked attribution buckets."""
     buckets = []
@@ -343,7 +437,9 @@ def _build_attribution_buckets(
         b = bmap.get(key_fn(end_dt))
         if not b:
             continue
-        est_v = agy_usage.row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset)
+        est_v = agy_usage.row_theoretical_weekly(
+            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
         if est_v is None:
             continue
         if agy_usage.is_third_party_model(r.get("model")):
@@ -437,7 +533,13 @@ def _build_attribution_buckets(
 
 
 def _build_external_bursts(
-    clean_rows, ledger_rows, weekly_rates=None, max_bursts=8, five_h_ratio=4.0, rate_preset="none"
+    clean_rows,
+    ledger_rows,
+    weekly_rates=None,
+    max_bursts=8,
+    five_h_ratio=4.0,
+    rate_preset="none",
+    rate_schedules=None,
 ):
     """
     Group consecutive external consumption minutes (gap <= 20m) into readable event bursts.
@@ -457,7 +559,9 @@ def _build_external_bursts(
         if agy_usage.is_third_party_model(r.get("model")):
             cg_intervals.append((s_ep - 60.0, e_ep + 120.0))
         else:
-            est = agy_usage.row_theoretical_weekly(r, weekly_rates, rate_preset=rate_preset)
+            est = agy_usage.row_theoretical_weekly(
+                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
             if est is None:
                 obs_v, _ = agy_usage.turn_measured_weekly_delta(r, five_h_to_weekly=five_h_to_w)
                 est = float(obs_v or 0.0)
@@ -717,11 +821,63 @@ def _order_pool_keys(keys):
     return ordered
 
 
+def _sanitize_live_snap_against_clean(live_snap, clean_rows):
+    """Replace stale pre-reset replica readings in live_snap with monotonic cleaned values."""
+    if not isinstance(live_snap, dict) or not live_snap.get("pools") or not clean_rows:
+        return live_snap
+    core_map = (
+        ("gemini_5h", "g5"),
+        ("gemini_weekly", "gw"),
+        ("claude_gpt_5h", "c5"),
+        ("claude_gpt_weekly", "cw"),
+    )
+    latest_c = clean_rows[-1]
+    clean_resets = latest_c.get("resets") or {}
+    raw_pools = live_snap.get("pools") or {}
+    new_pools = dict(raw_pools)
+    changed = False
+
+    for live_k, pk in core_map:
+        lp = raw_pools.get(live_k)
+        if not isinstance(lp, dict):
+            continue
+        win_conf = latest_c.get("window_confirmed")
+        if isinstance(win_conf, dict) and win_conf.get(pk) is False:
+            continue
+        clean_res_s = str(clean_resets.get(pk) or "")
+        clean_ep = parse_iso_epoch(clean_res_s) if clean_res_s else None
+        live_res_s = str(lp.get("resetsAt") or "")
+        live_ep = parse_iso_epoch(live_res_s) if live_res_s else None
+        clean_v = float(latest_c.get(pk) or 0.0)
+        live_v = float(lp.get("usedPercent") or 0.0) if lp.get("usedPercent") is not None else None
+
+        is_stale = False
+        if live_ep is not None and clean_ep is not None and live_ep < clean_ep - 120.0:
+            is_stale = True
+        elif (not clean_res_s) and clean_v < 1.0 and live_ep is not None and live_v is not None and live_v > 3.0:
+            is_stale = True
+
+        if is_stale:
+            upd = dict(lp)
+            upd["usedPercent"] = round(clean_v, 6)
+            upd["resetsAt"] = clean_res_s
+            upd["staleReplicaFiltered"] = True
+            new_pools[live_k] = upd
+            changed = True
+
+    if not changed:
+        return live_snap
+    out = dict(live_snap)
+    out["pools"] = new_pools
+    return out
+
+
 def build_dashboard_payload(window="24h", recent_n=25, live=True):
     """Build complete JSON payload for the Extensions sidebar dashboard."""
     now = datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     rate_preset = agy_usage.get_rate_preset()
+    app_ver_info = detect_antigravity_app_version()
 
     live_snap = None
     live_ms = 0
@@ -735,6 +891,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     ledger_rows = agy_usage.load_entries(LEDGER_PATH)
     weekly_rates = {}
     model_samples = {}
+    rate_schedules = {}
     days7_start = now - timedelta(days=7)
     quota_wk_start = agy_usage.detect_quota_week_start(
         ledger_rows, days7_start, monitor_rows=mon_all, pool_key="gemini_weekly", clean_rows=base_clean
@@ -753,16 +910,39 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             ledger_rows, monitor_rows=mon_all, pool="claude_gpt", clean_rows=base_clean
         )
         five_h_to_w = 1.0 / gem_ratio
-        weekly_rates, model_samples = agy_usage.calibrate_weekly_model_rates(
-            ledger_rows, overlapping, all_clusters, monitor_rows=mon_all, clean_rows=base_clean, gem_ratio=gem_ratio
+        weekly_rates, model_samples, rate_schedules = agy_usage.calibrate_weekly_model_rates(
+            ledger_rows,
+            overlapping,
+            all_clusters,
+            monitor_rows=mon_all,
+            clean_rows=base_clean,
+            gem_ratio=gem_ratio,
+            return_schedules=True,
         )
         today_sum = agy_usage.summarize_period(
-            ledger_rows, today_start, weekly_rates, five_h_to_weekly=five_h_to_w, rate_preset=rate_preset
+            ledger_rows,
+            today_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
         week_sum = agy_usage.summarize_period(
-            ledger_rows, quota_wk_start, weekly_rates, five_h_to_weekly=five_h_to_w, rate_preset=rate_preset
+            ledger_rows,
+            quota_wk_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
-        model_rows = _build_model_rows(ledger_rows, weekly_rates, model_samples, rate_preset=rate_preset)
+        model_rows = _build_model_rows(
+            ledger_rows,
+            weekly_rates,
+            model_samples,
+            rate_preset=rate_preset,
+            app_ver_info=app_ver_info,
+            rate_schedules=rate_schedules,
+        )
         recent_rows = _build_recent_rows(
             ledger_rows,
             overlapping,
@@ -770,6 +950,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             recent_n=recent_n,
             five_h_to_weekly=five_h_to_w,
             rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
         missing_tok = sum(1 for r in ledger_rows if not (r.get("tokens") or {}).get("billedSteps"))
     else:
@@ -791,6 +972,23 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         model_rows = []
         recent_rows = []
         missing_tok = 0
+
+    raw_clean_all = (
+        base_clean
+        if abs(five_h_to_w - 0.25) < 1e-4
+        else _clean_monitor_timeline_cached(MONITOR_LOG, mon_all, five_h_to_weekly=five_h_to_w)
+    )
+    clean_all, _corr_meta = _apply_token_corr_cached(
+        mon_stat_key,
+        ledger_stat_key,
+        raw_clean_all,
+        ledger_rows,
+        weekly_rates,
+        five_h_to_w,
+        rate_preset,
+        rate_schedules=rate_schedules,
+    )
+    live_snap = _sanitize_live_snap_against_clean(live_snap, clean_all)
 
     # Dynamic multi-subscription pool rendering
     pools_out = {}
@@ -830,20 +1028,6 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
 
     cutoff_ts = win_start_dt.timestamp()
     mon_win = [r for r in mon_all if agy_monitor._row_ts(r) >= cutoff_ts]
-    raw_clean_all = (
-        base_clean
-        if abs(five_h_to_w - 0.25) < 1e-4
-        else _clean_monitor_timeline_cached(MONITOR_LOG, mon_all, five_h_to_weekly=five_h_to_w)
-    )
-    clean_all, _corr_meta = _apply_token_corr_cached(
-        mon_stat_key,
-        ledger_stat_key,
-        raw_clean_all,
-        ledger_rows,
-        weekly_rates,
-        five_h_to_w,
-        rate_preset,
-    )
     win_summary = agy_monitor.summarize_clean_rows(mon_win, clean_all, since_ts=cutoff_ts)
     all_summary = agy_monitor.summarize_clean_rows(mon_all, clean_all)
     today_mon_summary = agy_monitor.summarize_clean_rows(
@@ -868,11 +1052,13 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         ledger_rows, mon_all, weekly_rates, today_start,
         live_snap=live_snap, mon_summary=today_mon_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
     rec_wk_gem = agy_usage.reconcile_shared_pools(
         ledger_rows, mon_all, weekly_rates, quota_wk_start,
         live_snap=live_snap, mon_summary=wk_gem_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
     rec_wk_cg = (
         rec_wk_gem
@@ -881,12 +1067,14 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             ledger_rows, mon_all, weekly_rates, cg_wk_start,
             live_snap=live_snap, mon_summary=wk_cg_summary,
             five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
     )
     rec_win = agy_usage.reconcile_shared_pools(
         ledger_rows, mon_all, weekly_rates, win_start_dt,
         live_snap=live_snap, mon_summary=win_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
 
     clean_win = win_summary.get("clean_rows") or []
@@ -1037,24 +1225,50 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             },
             "series": _downsample_clean_series(clean_win),
             "buckets": _build_attribution_buckets(
-                window, now, win_start_dt, ledger_rows, clean_win, weekly_rates, rate_preset=rate_preset
+                window,
+                now,
+                win_start_dt,
+                ledger_rows,
+                clean_win,
+                weekly_rates,
+                rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             ),
             "externalBursts": _build_external_bursts(
-                clean_win, ledger_rows, weekly_rates, five_h_ratio=gem_ratio, rate_preset=rate_preset
+                clean_win,
+                ledger_rows,
+                weekly_rates,
+                five_h_ratio=gem_ratio,
+                rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             ),
             "externalBursts24h": _build_external_bursts(
-                clean_24h, ledger_rows, weekly_rates, five_h_ratio=gem_ratio, rate_preset=rate_preset
+                clean_24h,
+                ledger_rows,
+                weekly_rates,
+                five_h_ratio=gem_ratio,
+                rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             ),
             "externalBursts7d": _build_external_bursts(
-                clean_7d, ledger_rows, weekly_rates, five_h_ratio=gem_ratio, rate_preset=rate_preset
+                clean_7d,
+                ledger_rows,
+                weekly_rates,
+                five_h_ratio=gem_ratio,
+                rate_preset=rate_preset,
+                rate_schedules=rate_schedules,
             ),
             "recentChanges": recent_changes,
         },
         "models": model_rows,
+        "cacheFilterVersion": app_ver_info.get("version") or "",
+        "cacheFilterSince": app_ver_info.get("sinceIso") or "",
         "recentTurns": recent_rows,
         "missingTokens": missing_tok,
         "diagnostics": {
             "version": __version__,
+            "appVersion": app_ver_info.get("version") or "",
+            "appVersionSince": app_ver_info.get("sinceIso") or "",
             "dataDir": DATA_DIR,
             "platform": sys.platform,
             "pythonVersion": sys.version.split()[0],
@@ -1101,8 +1315,13 @@ def _render_in_memory_summary(lang="zh-CN"):
         lines.append("[Calibrated Models]")
         for m in payload["models"][:15]:
             suffix = " (preset)" if m.get("rateKind") == "preset" else (" (est)" if m.get("estimated") else "")
-            r_str = f"{m['rateWeekly']:.4f}%/1M EqIn{suffix}" if m["rateWeekly"] is not None else "pending"
-            lines.append(f"  - {m['model']}: {m['turns']}t/{m['steps']}s, hit={m['hitPct']:.1f}%, rate={r_str}")
+            if m["rateWeekly"] is not None:
+                shift_note = f" (prev {m['prevRateWeekly']:.2f})" if m.get("rateShifted") and m.get("prevRateWeekly") is not None else ""
+                r_str = f"{m['rateWeekly']:.4f}%/1M EqIn{shift_note}{suffix}"
+            else:
+                r_str = "pending"
+            hit_str = f"{m['hitPct']:.1f}%" if m.get("hitPct") is not None else "-"
+            lines.append(f"  - {m['model']}: {m['turns']}t/{m['steps']}s, hit={hit_str}, rate={r_str}")
     else:
         lines.append(f"Antigravity Usage Monitor 用量摘要 ({payload['generatedAt']})")
         lines.append(
@@ -1120,8 +1339,13 @@ def _render_in_memory_summary(lang="zh-CN"):
         lines.append("[已校准模型]")
         for m in payload["models"][:15]:
             suffix = " (预设)" if m.get("rateKind") == "preset" else (" (估)" if m.get("estimated") else "")
-            r_str = f"{m['rateWeekly']:.4f}%/1M等效{suffix}" if m["rateWeekly"] is not None else "待采集"
-            lines.append(f"  - {m['model']}: {m['turns']}轮/{m['steps']}步, 命中={m['hitPct']:.1f}%, 单价={r_str}")
+            if m["rateWeekly"] is not None:
+                shift_note = f" (原{m['prevRateWeekly']:.2f})" if m.get("rateShifted") and m.get("prevRateWeekly") is not None else ""
+                r_str = f"{m['rateWeekly']:.4f}%/1M等效{shift_note}{suffix}"
+            else:
+                r_str = "待采集"
+            hit_str = f"{m['hitPct']:.1f}%" if m.get("hitPct") is not None else "-"
+            lines.append(f"  - {m['model']}: {m['turns']}轮/{m['steps']}步, 命中={hit_str}, 单价={r_str}")
 
     return "\n".join(lines) + "\n"
 

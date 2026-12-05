@@ -33,6 +33,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --um-warn: #b45309;
       --um-danger: #b91c1c;
       --um-ok: #047857;
+      --um-claude-0a: #db2777;
+      --um-claude-0b: #f97316;
+      --um-claude-1a: #ea580c;
+      --um-claude-1b: #eab308;
+      --um-claude-2a: #9333ea;
+      --um-claude-2b: #ec4899;
+      --um-claude-3a: #e11d48;
+      --um-claude-3b: #f59e0b;
+      --um-claude-4a: #7c3aed;
+      --um-claude-4b: #f43f5e;
       --um-idle-band: color-mix(in srgb, var(--foreground, #111827) 7%, transparent);
       --um-sleep-band: color-mix(in srgb, var(--um-off) 11%, transparent);
       --um-grid-line: color-mix(in srgb, var(--foreground, #111827) 16%, transparent);
@@ -63,6 +73,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --um-warn: #fcd34d;
       --um-danger: #fca5a5;
       --um-ok: #6ee7b7;
+      --um-claude-0a: #f472b6;
+      --um-claude-0b: #fb923c;
+      --um-claude-1a: #fb923c;
+      --um-claude-1b: #fde047;
+      --um-claude-2a: #c084fc;
+      --um-claude-2b: #f472b6;
+      --um-claude-3a: #fb7185;
+      --um-claude-3b: #fbbf24;
+      --um-claude-4a: #a78bfa;
+      --um-claude-4b: #fb7185;
     }
 
     * { box-sizing: border-box; }
@@ -608,7 +628,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       text-overflow: ellipsis;
     }
     .mbar-track {
-      height: 6px;
+      height: 7px;
       width: 100%;
       border-radius: 99px;
       background: var(--um-surface-2);
@@ -618,6 +638,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       height: 100%;
       border-radius: 99px;
       background: linear-gradient(90deg, var(--um-local), var(--um-g5));
+    }
+    .mbar-fill.claude-bar-0 { background: linear-gradient(90deg, var(--um-claude-0a), var(--um-claude-0b)); }
+    .mbar-fill.claude-bar-1 { background: linear-gradient(90deg, var(--um-claude-1a), var(--um-claude-1b)); }
+    .mbar-fill.claude-bar-2 { background: linear-gradient(90deg, var(--um-claude-2a), var(--um-claude-2b)); }
+    .mbar-fill.claude-bar-3 { background: linear-gradient(90deg, var(--um-claude-3a), var(--um-claude-3b)); }
+    .mbar-fill.claude-bar-4 { background: linear-gradient(90deg, var(--um-claude-4a), var(--um-claude-4b)); }
+    .models-meta-line {
+      margin: -4px 0 8px;
+      font-size: 11px;
+      color: var(--um-muted);
+      font-family: var(--um-mono);
     }
     .mbar-sub {
       display: flex;
@@ -834,8 +865,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div id="pane-ledger" class="pane">
     <div class="sec-head">
       <span class="sec-title" id="secModelsTitle">我最常用哪些模型</span>
-      <span class="sec-sub">In:Cache:Out = 1:0.05:5</span>
+      <div class="seg-mini" id="modelSortGroup">
+        <button class="active" data-msort="quota" id="btnModelSortQuota">按耗额</button>
+        <button data-msort="token" id="btnModelSortToken">按Token</button>
+      </div>
     </div>
+    <div class="models-meta-line" id="modelsMetaSub">In:Cache:Out = 1:0.05:5</div>
     <div id="modelBars" class="model-bars"></div>
 
     <div class="sec-head">
@@ -909,6 +944,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     let linePoolMode = 'gemini';
     let barPoolMode = 'gw';
     let chgFilter = 'all';
+    let modelSortMode = localStorage.getItem('um_model_sort') === 'token' ? 'token' : 'quota';
     let showRawNoise = false;
     let latestData = null;
     let bootUiVersion = '';
@@ -1003,10 +1039,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         thChgTag: '当时情况',
         noChanges: '当前筛选下没有扣额记录',
         secModels: '我最常用哪些模型',
+        sortByQuota: '按耗额',
+        sortByToken: '按Token',
+        modelsMetaToken: '按总 Token (In+Cache+Out) 排序',
+        modelsMetaTokenWithVer: v => `按总 Token 排序 · 缓存命中仅统计 v${v}`,
+        tokBreakdown: (i, c, o) => `In ${i} / C ${c} / Out ${o}`,
         pendingCal: '待采集',
         estSibling: '* 参考同系',
         estPreset: '* 预设初值',
+        ratePrev: p => ` (原${p})`,
         modelSub: (t, s, hit) => `${t} 次对话 / ${s} 步 · 缓存命中 ${hit}%`,
+        modelSubNoCurCache: (t, s) => `${t} 次对话 / ${s} 步 · 缓存命中 - (当前版本暂无)`,
+        modelsMetaWithVer: v => `In:Cache:Out = 1:0.05:5 · 缓存命中仅统计 v${v}`,
         ratePer1M: r => `每1M耗额 ${r}`,
         noModels: '暂无模型用量记录',
         secRecent: '我最近的对话记录 (最近 25 组)',
@@ -1027,8 +1071,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         btnDownloadSummary: '下载 .txt 摘要',
         secPreset: '冷启动模型单价预设',
         presetNone: '关闭 — 仅按本机实测自动校准（推荐 Pro / 免费用户）',
-        presetUltra5x: 'Google AI Ultra 5x（carbon 1.0% · neon 0.5% · hydrogen 0.25%）',
-        presetUltra20x: 'Google AI Ultra 20x（carbon 0.25% · neon 0.125% · hydrogen 0.0625%）',
+        presetUltra5x: 'Google AI Ultra 5x（carbon 2.0% · neon 0.5% · hydrogen 0.25%）',
+        presetUltra20x: 'Google AI Ultra 20x（carbon 0.5% · neon 0.125% · hydrogen 0.0625%）',
         presetNote: '仅适用于 Ultra 5x / 20x 用户冷启动估算；Pro 与免费用户请保持关闭。积累到本机干净实测样本后会自动覆盖预设；gemini-4-argon 暂不预置，会在首轮实测后自动校准。',
         presetSaved: p => `已切换单价预设: ${p}`,
         secDiag: '运行诊断',
@@ -1039,6 +1083,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         copyFailed: '复制失败',
         downloadedSummary: f => `已下载 ${f}`,
         diagVer: '插件版本',
+        diagAppVer: 'Antigravity 版本',
         diagBill: '计费模式',
         diagPreset: '冷启动预设',
         diagPresetVal: p => p === 'ultra_5x' ? 'Ultra 5x' : (p === 'ultra_20x' ? 'Ultra 20x' : '关闭 (纯自校准)'),
@@ -1147,10 +1192,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         thChgTag: 'Context',
         noChanges: 'No matching deduction events',
         secModels: 'Calibrated Model Usage',
+        sortByQuota: 'By Quota',
+        sortByToken: 'By Tokens',
+        modelsMetaToken: 'Sorted by total tokens (In+Cache+Out)',
+        modelsMetaTokenWithVer: v => `Sorted by total tokens · Cache hit: v${v} only`,
+        tokBreakdown: (i, c, o) => `In ${i} / C ${c} / Out ${o}`,
         pendingCal: 'pending',
         estSibling: '* family fallback',
         estPreset: '* preset prior',
+        ratePrev: p => ` (prev ${p})`,
         modelSub: (t, s, hit) => `${t} turns / ${s} steps · Cache hit ${hit}%`,
+        modelSubNoCurCache: (t, s) => `${t} turns / ${s} steps · Cache hit - (no current-ver data)`,
+        modelsMetaWithVer: v => `In:Cache:Out = 1:0.05:5 · Cache hit: v${v} only`,
         ratePer1M: r => `${r} / 1M EqIn`,
         noModels: 'No model usage recorded yet',
         secRecent: 'Recent Conversations (Last 25)',
@@ -1171,8 +1224,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         btnDownloadSummary: 'Download .txt Summary',
         secPreset: 'Cold-Start Model Rate Preset',
         presetNone: 'Off — Self-calibrate from local data only (Pro / Free)',
-        presetUltra5x: 'Google AI Ultra 5x (carbon 1.0% · neon 0.5% · hydrogen 0.25%)',
-        presetUltra20x: 'Google AI Ultra 20x (carbon 0.25% · neon 0.125% · hydrogen 0.0625%)',
+        presetUltra5x: 'Google AI Ultra 5x (carbon 2.0% · neon 0.5% · hydrogen 0.25%)',
+        presetUltra20x: 'Google AI Ultra 20x (carbon 0.5% · neon 0.125% · hydrogen 0.0625%)',
         presetNote: 'Applies to Google AI Ultra 5x / 20x cold start only; keep Off for Pro & Free tiers. Local clean samples always override presets automatically. gemini-4-argon stays un-seeded until observed locally.',
         presetSaved: p => `Rate preset updated: ${p}`,
         secDiag: 'Diagnostics',
@@ -1183,6 +1236,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         copyFailed: 'Copy failed',
         downloadedSummary: f => `Downloaded ${f}`,
         diagVer: 'Plugin Version',
+        diagAppVer: 'Antigravity Version',
         diagBill: 'Billing Mode',
         diagPreset: 'Rate Preset',
         diagPresetVal: p => p === 'ultra_5x' ? 'Ultra 5x' : (p === 'ultra_20x' ? 'Ultra 20x' : 'Off (self-calibrated)'),
@@ -1260,6 +1314,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('thChgTag').textContent = t.thChgTag;
 
       document.getElementById('secModelsTitle').textContent = t.secModels;
+      const btnQuota = document.getElementById('btnModelSortQuota');
+      const btnToken = document.getElementById('btnModelSortToken');
+      if (btnQuota && btnToken) {
+        btnQuota.textContent = t.sortByQuota;
+        btnToken.textContent = t.sortByToken;
+        btnQuota.classList.toggle('active', modelSortMode === 'quota');
+        btnToken.classList.toggle('active', modelSortMode === 'token');
+      }
       document.getElementById('secRecentTurnsTitle').textContent = t.secRecent;
       document.getElementById('thRecTime').textContent = t.thRecTime;
       document.getElementById('thRecWs').textContent = t.thRecWs;
@@ -2083,26 +2145,100 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       renderChangesTable(d);
     }
 
+    function getModelTotalTok(m) {
+      if (m && m.totalTok !== undefined && m.totalTok !== null) return Number(m.totalTok) || 0;
+      return (Number(m && m.inTok) || 0) + (Number(m && m.crTok) || 0) + (Number(m && m.outTok) || 0);
+    }
+
+    function isClaudeModel(name) {
+      return String(name || '').toLowerCase().includes('claude');
+    }
+
+    function pickClaudeBarClass(modelName, usedSlots) {
+      const low = String(modelName || '').toLowerCase();
+      let slot = -1;
+      if (low.includes('opus')) slot = 0;
+      else if (low.includes('sonnet')) slot = 1;
+      else if (low.includes('haiku')) slot = 2;
+      else {
+        let h = 0;
+        for (let i = 0; i < low.length; i++) h = (h * 31 + low.charCodeAt(i)) >>> 0;
+        slot = h % 5;
+      }
+      if (usedSlots.has(slot)) {
+        for (let k = 1; k <= 5; k++) {
+          const cand = (slot + k) % 5;
+          if (!usedSlots.has(cand)) {
+            slot = cand;
+            break;
+          }
+        }
+      }
+      usedSlots.add(slot);
+      return `claude-bar-${slot}`;
+    }
+
     function renderLedger(d) {
       const t = T();
-      const models = d.models || [];
+      const isTokSort = modelSortMode === 'token';
+      const modelsSubEl = document.getElementById('modelsMetaSub');
+      if (modelsSubEl) {
+        if (isTokSort) {
+          modelsSubEl.textContent = d.cacheFilterVersion
+            ? t.modelsMetaTokenWithVer(d.cacheFilterVersion)
+            : t.modelsMetaToken;
+        } else {
+          modelsSubEl.textContent = d.cacheFilterVersion
+            ? t.modelsMetaWithVer(d.cacheFilterVersion)
+            : 'In:Cache:Out = 1:0.05:5';
+        }
+      }
+      const rawModels = Array.isArray(d.models) ? d.models : [];
+      const claudeClassMap = {};
+      const usedClaudeSlots = new Set();
+      rawModels.slice().sort((a, b) => String(a.model || '').localeCompare(String(b.model || ''))).forEach(m => {
+        if (isClaudeModel(m.model)) {
+          claudeClassMap[m.model] = pickClaudeBarClass(m.model, usedClaudeSlots);
+        }
+      });
+      const grandTotalTok = rawModels.reduce((s, m) => s + getModelTotalTok(m), 0);
+      const models = isTokSort
+        ? rawModels.slice().sort((a, b) => (getModelTotalTok(b) - getModelTotalTok(a)) || ((b.turns || 0) - (a.turns || 0)) || ((b.steps || 0) - (a.steps || 0)))
+        : rawModels;
       document.getElementById('modelBars').innerHTML = models.length ? models.map(m => {
         const estTag = m.rateKind === 'preset' ? t.estPreset : (m.estimated ? t.estSibling : '');
+        const shiftTag = (m.rateShifted && m.prevRateWeekly !== null && m.prevRateWeekly !== undefined)
+          ? t.ratePrev(Number(m.prevRateWeekly).toFixed(2))
+          : '';
         const rateTxt = m.rateWeekly !== null
-          ? `${fmtSpend(m.rateWeekly, 4)}${estTag}`
+          ? `${fmtSpend(m.rateWeekly, 4)}${shiftTag}${estTag}`
           : t.pendingCal;
         const estTxt = m.estGw !== null ? `${fmtSpend(m.estGw, 4)}${m.estimated ? '*' : ''}` : '-';
-        const wPct = Math.max(0, Math.min(100, Number(m.sharePct || 0)));
+        const totTok = getModelTotalTok(m);
+        const wPct = isTokSort
+          ? Math.max(0, Math.min(100, m.tokSharePct !== undefined && m.tokSharePct !== null ? Number(m.tokSharePct) : (grandTotalTok > 0 ? (100 * totTok / grandTotalTok) : 0)))
+          : Math.max(0, Math.min(100, Number(m.sharePct || 0)));
+        const fillW = wPct > 0 ? Math.max(0.8, wPct) : 0;
+        const barCls = `mbar-fill${claudeClassMap[m.model] ? ' ' + claudeClassMap[m.model] : ''}`;
+        const primaryValHtml = isTokSort
+          ? `${esc(fmtTok(totTok))} <span style="color:var(--um-muted);font-weight:400">(${wPct.toFixed(1)}%)</span>`
+          : `${esc(estTxt)} <span style="color:var(--um-muted);font-weight:400">(${wPct.toFixed(1)}%)</span>`;
+        const rightSubTxt = isTokSort
+          ? t.tokBreakdown(fmtTok(m.inTok), fmtTok(m.crTok), fmtTok(m.outTok))
+          : t.ratePer1M(rateTxt);
+        const subTxt = (m.hitPct === null || m.hitPct === undefined)
+          ? t.modelSubNoCurCache(m.turns, m.steps)
+          : t.modelSub(m.turns, m.steps, Number(m.hitPct).toFixed(1));
         return `
           <div class="mbar-row">
             <div class="mbar-top">
               <span class="mbar-name">${esc(m.model)}</span>
-              <span style="font-family:var(--um-mono);font-weight:700">${esc(estTxt)} <span style="color:var(--um-muted);font-weight:400">(${wPct.toFixed(1)}%)</span></span>
+              <span style="font-family:var(--um-mono);font-weight:700">${primaryValHtml}</span>
             </div>
-            <div class="mbar-track"><div class="mbar-fill" style="width:${wPct.toFixed(1)}%"></div></div>
+            <div class="mbar-track"><div class="${barCls}" style="width:${fillW.toFixed(1)}%"></div></div>
             <div class="mbar-sub">
-              <span>${esc(t.modelSub(m.turns, m.steps, m.hitPct.toFixed(1)))}</span>
-              <span>${esc(t.ratePer1M(rateTxt))}</span>
+              <span>${esc(subTxt)}</span>
+              <span>${esc(rightSubTxt)}</span>
             </div>
           </div>
         `;
@@ -2144,7 +2280,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cR = diag.cgRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const poolsTxt = (diag.poolKeys && diag.poolKeys.length) ? diag.poolKeys.join(', ') : '-';
       const rows = [
-        [t.diagVer, `v${diag.version || '0.2.1'}`],
+        [t.diagVer, `v${diag.version || '0.2.2'}`],
+        [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagBill, `${diag.billingMode || '-'}${diag.plan ? ' (' + diag.plan + ')' : ''}`],
         [t.diagPreset, t.diagPresetVal(activePreset)],
         [t.diagRatioGem, t.diagCal(Number(gR.ratio || 4).toFixed(2), gR.samples || 0, gR.calibrated)],
@@ -2296,6 +2433,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         el.classList.add('active');
         chgFilter = el.dataset.cfilter;
         if (latestData) renderChangesTable(latestData);
+      });
+    });
+
+    document.querySelectorAll('#modelSortGroup button').forEach(el => {
+      el.addEventListener('click', () => {
+        document.querySelectorAll('#modelSortGroup button').forEach(b => b.classList.remove('active'));
+        el.classList.add('active');
+        modelSortMode = el.dataset.msort === 'token' ? 'token' : 'quota';
+        localStorage.setItem('um_model_sort', modelSortMode);
+        if (latestData) renderLedger(latestData);
       });
     });
 

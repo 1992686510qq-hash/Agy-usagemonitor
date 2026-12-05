@@ -22,7 +22,7 @@ SRC_DIR = os.path.dirname(os.path.realpath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from common import fetch_quota_best, parse_iso_epoch
+from common import detect_antigravity_app_version, fetch_quota_best, parse_iso_epoch
 from paths import ACTIVE_DIR, BRAIN_DIR, DATA_DIR, LEDGER_PATH
 
 # Turns longer than 15 minutes with >5 min avg step likely involved sleep / hibernate
@@ -411,6 +411,9 @@ def handle_stop(payload):
         "tokenSteps": token_steps,
         "pools": deltas,
     }
+    app_ver = (detect_antigravity_app_version() or {}).get("version") or ""
+    if app_ver:
+        entry["appVersion"] = app_ver
     if pre_res_suspected:
         entry["preReservationSuspected"] = True
 

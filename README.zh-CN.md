@@ -78,7 +78,8 @@ cd Agy-usagemonitor
 
 | 模型系列 | Ultra 5x（周额度% / 1M 等效） | Ultra 20x（周额度% / 1M 等效） | 说明 |
 | :--- | :--- | :--- | :--- |
-| `gemini-4-carbon-*` / `gemini-pro-orchestrator` | `1.0000%` | `0.2500%` | Ultra 5x 实测基准（权重 `In:Cache:Out = 1:0.05:5`） |
+| `gemini-4-carbon-*` | `2.0000%` | `0.5000%` | Ultra 5x 实测基准（权重 `In:Cache:Out = 1:0.05:5`） |
+| `gemini-pro-orchestrator` | `1.0000%` | `0.2500%` | Ultra 5x 实测基准 |
 | `gemini-4-neon-*` | `0.5000%` | `0.1250%` | Ultra 5x 实测基准 |
 | `gemini-4-hydrogen-*` / `gemini-flash-worker-agy` | `0.2500%` | `0.0625%` | Ultra 5x 实测基准 |
 | `gemini-4-argon-*` | 暂不预置（待采集） | 暂不预置（待采集） | 暂无实测样本，不填猜测值；首轮干净实测后自动校准 |

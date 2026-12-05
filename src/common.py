@@ -5,6 +5,7 @@
 import ctypes
 import json
 import os
+import plistlib
 import re
 import sys
 import time
@@ -414,3 +415,121 @@ def safe_print(*args, **kwargs):
         stream.write(safe_text)
         if flush:
             stream.flush()
+
+
+_APP_VER_CACHE = {"ts": 0.0, "info": None}
+_STARTING_APP_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\].*Starting app \(v([^)]+)\)"
+)
+
+
+def _antigravity_main_log_candidates():
+    """Return cross-platform candidate paths for Antigravity desktop main.log."""
+    cands = []
+    if sys.platform == "darwin":
+        cands.append(os.path.expanduser("~/Library/Logs/Antigravity/main.log"))
+    elif os.name == "nt":
+        appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+        cands.append(os.path.join(appdata, "Antigravity", "logs", "main.log"))
+    else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        cands.append(os.path.join(xdg_cfg, "Antigravity", "logs", "main.log"))
+    return cands
+
+
+def detect_antigravity_app_version():
+    """
+    Detect installed Antigravity desktop version & when this version started running locally.
+    Cached in memory for 60s; strictly fail-open across macOS/Linux/Windows.
+    """
+    now = time.time()
+    cached = _APP_VER_CACHE.get("info")
+    if cached is not None and (now - float(_APP_VER_CACHE.get("ts") or 0.0)) < 60.0:
+        return cached
+
+    cur_ver = ""
+    if sys.platform == "darwin":
+        info_plist = "/Applications/Antigravity.app/Contents/Info.plist"
+        if os.path.isfile(info_plist):
+            try:
+                with open(info_plist, "rb") as f:
+                    pl = plistlib.load(f)
+                cur_ver = str(
+                    pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or ""
+                ).strip()
+            except Exception:
+                cur_ver = ""
+
+    log_entries = []
+    for main_log in _antigravity_main_log_candidates():
+        if not os.path.isfile(main_log):
+            continue
+        try:
+            with open(main_log, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if "Starting app (v" not in line:
+                        continue
+                    m = _STARTING_APP_RE.match(line)
+                    if m:
+                        log_entries.append((m.group(1), m.group(2).strip()))
+            if log_entries:
+                break
+        except Exception:
+            continue
+
+    if not cur_ver and log_entries:
+        cur_ver = log_entries[-1][1]
+
+    since_ts = None
+    since_iso = ""
+    if cur_ver:
+        prev_ver = None
+        since_str = ""
+        for ts_str, ver in log_entries:
+            if ver == cur_ver and prev_ver != cur_ver:
+                since_str = ts_str
+            prev_ver = ver
+        if since_str:
+            try:
+                dt = datetime.strptime(since_str, "%Y-%m-%d %H:%M:%S")
+                since_ts = dt.timestamp()
+                since_iso = since_str
+            except Exception:
+                since_ts = None
+                since_iso = ""
+
+        if since_ts is None and sys.platform == "darwin" and os.path.exists("/Applications/Antigravity.app"):
+            try:
+                ct = float(os.stat("/Applications/Antigravity.app").st_ctime)
+                since_ts = ct
+                since_iso = datetime.fromtimestamp(ct).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+
+    res = {"version": cur_ver, "sinceTs": since_ts, "sinceIso": since_iso}
+    _APP_VER_CACHE["ts"] = now
+    _APP_VER_CACHE["info"] = res
+    return res
+
+
+def is_current_app_version_row(row, app_ver_info):
+    """Return True when `row` belongs to the currently installed Antigravity app version."""
+    if not app_ver_info or not app_ver_info.get("version"):
+        return True
+    cur_ver = str(app_ver_info["version"]).strip()
+    row_ver = str((row or {}).get("appVersion") or "").strip()
+    if row_ver:
+        return row_ver == cur_ver
+    since_ts = app_ver_info.get("sinceTs")
+    if since_ts is None:
+        return True
+    try:
+        r_ts = float(
+            (row or {}).get("startTs")
+            or (row or {}).get("ts")
+            or parse_iso_epoch((row or {}).get("endIso"))
+            or 0.0
+        )
+    except (TypeError, ValueError):
+        return False
+    return r_ts >= float(since_ts)

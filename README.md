@@ -78,7 +78,8 @@ By default (`none` / Off), UsageMonitor learns every model's burn rate purely fr
 
 | Model Family | Ultra 5x (Weekly % / 1M EqIn) | Ultra 20x (Weekly % / 1M EqIn) | Notes |
 | :--- | :--- | :--- | :--- |
-| `gemini-4-carbon-*` / `gemini-pro-orchestrator` | `1.0000%` | `0.2500%` | Verified on Ultra 5x (`In:Cache:Out = 1:0.05:5`) |
+| `gemini-4-carbon-*` | `2.0000%` | `0.5000%` | Verified on Ultra 5x (`In:Cache:Out = 1:0.05:5`) |
+| `gemini-pro-orchestrator` | `1.0000%` | `0.2500%` | Verified on Ultra 5x |
 | `gemini-4-neon-*` | `0.5000%` | `0.1250%` | Verified on Ultra 5x |
 | `gemini-4-hydrogen-*` / `gemini-flash-worker-agy` | `0.2500%` | `0.0625%` | Verified on Ultra 5x |
 | `gemini-4-argon-*` | Un-seeded (`pending`) | Un-seeded (`pending`) | Excluded intentionally; auto-calibrates on first local clean turn |
