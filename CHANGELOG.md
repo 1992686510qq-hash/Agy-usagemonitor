@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.3 (2026-12-06)
+
+### Fixed
+- **Overview Recent External Activity `7d` Toggle (`src/dashboard_data.py`, `src/dashboard_ui.py`)**:
+  - Raised `_build_external_bursts` `max_bursts` limits from the default `8` to `24` for `24h` and `60` for `7d` in `build_dashboard_payload()`, removed the frontend `.slice(0, 6)` truncation in `renderBurstsFeed()`, and added `#burstsMetaSub` count/total summary plus `.burst-list.scrollable` for overflow scrolling.
+- **Trends & Split `7d` Chart Sleep-Band Shading (`src/dashboard_data.py`, `src/dashboard_ui.py`)**:
+  - Fixed `_downsample_clean_series()` exporting inter-sample downsampling intervals instead of the true monitor `c["gap_sec"]` as `gapBeforeSec`, and preserved pre-gap predecessor index `orig_i - 1` during secondary stride trimming.
+  - Updated `renderLineChart()` to draw purple sleep-hatch bands and break line paths strictly on `p.offlineGap` (anchored by `Math.max(series[i - 1].ts, p.ts - p.gapBeforeSec)`) rather than downsampling stride `gapBeforeSec > 300`, eliminating false purple shading across normal 7-day intervals.
+
 ## v0.2.2 (2026-12-05)
 
 ### Added & Improved

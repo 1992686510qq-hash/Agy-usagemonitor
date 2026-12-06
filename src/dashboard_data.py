@@ -341,21 +341,22 @@ def _downsample_clean_series(clean_rows, max_points=320):
         indices = sorted(idx_set)
         if len(indices) > max_points * 2:
             stride = max(1, len(indices) // (max_points * 2))
-            kept = []
+            kept_set = set()
             for pos, orig_i in enumerate(indices):
                 c = clean_rows[orig_i]
-                if c["offline_gap"] or any(c["window_resets"].values()) or (pos % stride == 0):
-                    kept.append(orig_i)
-            if kept[-1] != n - 1:
-                kept.append(n - 1)
-            indices = kept
+                if c["offline_gap"] or any(c["window_resets"].values()):
+                    kept_set.add(orig_i)
+                    if orig_i > 0:
+                        kept_set.add(orig_i - 1)
+                elif pos % stride == 0:
+                    kept_set.add(orig_i)
+            kept_set.add(n - 1)
+            indices = sorted(kept_set)
 
     pts = []
-    for pos, i in enumerate(indices):
+    for i in indices:
         c = clean_rows[i]
-        gap_before = 0.0
-        if pos > 0:
-            gap_before = max(0.0, c["ts"] - clean_rows[indices[pos - 1]]["ts"])
+        gap_before = float(c.get("gap_sec") or 0.0)
         pts.append(
             {
                 "ts": round(float(c["ts"]), 3),
@@ -1238,6 +1239,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 clean_win,
                 ledger_rows,
                 weekly_rates,
+                max_bursts=60 if window == "7d" else 24,
                 five_h_ratio=gem_ratio,
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,
@@ -1246,6 +1248,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 clean_24h,
                 ledger_rows,
                 weekly_rates,
+                max_bursts=24,
                 five_h_ratio=gem_ratio,
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,
@@ -1254,6 +1257,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 clean_7d,
                 ledger_rows,
                 weekly_rates,
+                max_bursts=60,
                 five_h_ratio=gem_ratio,
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,

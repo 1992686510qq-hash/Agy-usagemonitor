@@ -1,7 +1,7 @@
 {
   "name": "usage-monitor",
   "displayName": "Antigravity Usage Monitor",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Local Antigravity shared-pool quota reconciliation, 1-minute denoised watermark monitor, quiet-window model rate calibration, and bilingual Extensions sidecar dashboard.",
   "logo": "logo.svg",
   "suggestedPrompts": [

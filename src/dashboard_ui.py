@@ -404,6 +404,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       flex-direction: column;
       gap: 6px;
     }
+    .burst-list.scrollable {
+      max-height: 380px;
+      overflow-y: auto;
+      padding-right: 3px;
+    }
     .burst-item {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -764,6 +769,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button data-obw="7d" id="btnObw7d">近7天</button>
       </div>
     </div>
+    <div class="models-meta-line" id="burstsMetaSub"></div>
     <div id="burstsFeed" class="burst-list"></div>
 
     <div class="sec-head">
@@ -1013,6 +1019,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         weeklyUnit: '周额度',
         fiveHUnit: '5小时',
         noExtBursts: '这段时间没人偷偷用你的额度',
+        burstsMeta: (w, n, parts) => `${w} 共 ${n} 次${parts ? ' · ' + parts : ''}`,
         lookRecent: '看最近:',
         compareRaw: '对比原始数据',
         compareRawTip: '叠加官方未过滤跳变的原始曲线',
@@ -1166,6 +1173,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         weeklyUnit: 'Weekly',
         fiveHUnit: '5h',
         noExtBursts: 'No external pool consumption detected in this window',
+        burstsMeta: (w, n, parts) => `${w} · ${n} event${n === 1 ? '' : 's'}${parts ? ' · ' + parts : ''}`,
         lookRecent: 'Range:',
         compareRaw: 'Raw overlay',
         compareRawTip: 'Overlay unfiltered raw quota series with server noise spikes',
@@ -1521,7 +1529,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const bursts = overviewBurstWindow === '7d'
         ? (m.externalBursts7d || m.externalBursts || [])
         : (m.externalBursts24h || m.externalBursts || []);
-      document.getElementById('burstsFeed').innerHTML = bursts.length ? bursts.slice(0, 6).map(b => {
+      const winLbl = overviewBurstWindow === '7d' ? t.win7d : t.win24h;
+      const sumGw = bursts.reduce((s, b) => s + Number(b.gwDelta || 0), 0);
+      const sumCw = bursts.reduce((s, b) => s + Number(b.cwDelta || 0), 0);
+      const summaryParts = [];
+      if (sumGw >= 0.005) summaryParts.push(`Gemini -${sumGw.toFixed(2)}%`);
+      if (sumCw >= 0.005) summaryParts.push(`C/G -${sumCw.toFixed(2)}%`);
+      const metaEl = document.getElementById('burstsMetaSub');
+      if (metaEl) {
+        metaEl.textContent = bursts.length ? t.burstsMeta(winLbl, bursts.length, summaryParts.join(' · ')) : '';
+      }
+      const feedEl = document.getElementById('burstsFeed');
+      feedEl.classList.toggle('scrollable', bursts.length > 6);
+      feedEl.scrollTop = 0;
+      feedEl.innerHTML = bursts.length ? bursts.map(b => {
         const isOff = b.kind === 'offline';
         let kindPill = `<span class="pill ext">${esc(t.pillIdle)}</span>`;
         if (isOff) {
@@ -1803,18 +1824,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       let bStart = null;
       for (let i = 0; i < series.length; i++) {
         const p = series[i];
-        if (i > 0 && p.gapBeforeSec > 300) {
+        if (i > 0 && p.offlineGap) {
+          const sleepStartTs = p.gapBeforeSec > 0 ? Math.max(series[i - 1].ts, p.ts - p.gapBeforeSec) : series[i - 1].ts;
           if (bStart !== null) {
-            const x1 = xOf(bStart), x2 = xOf(series[i - 1].ts);
+            const x1 = xOf(bStart), x2 = xOf(sleepStartTs);
             if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
             bStart = null;
           }
-          const gx1 = xOf(series[i - 1].ts), gx2 = xOf(p.ts);
+          const gx1 = xOf(sleepStartTs), gx2 = xOf(p.ts);
           const gw = Math.max(2, gx2 - gx1);
           bandsSvg += `<rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="url(#sleepHatch)" />`;
           if (gw > 28) {
             bandsSvg += `<text x="${(gx1 + gw / 2).toFixed(1)}" y="${(padT + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--um-off)" opacity="0.9">${esc(t.chartSleep)}</text>`;
           }
+          if (p.idle) bStart = p.ts;
           continue;
         }
         if (p.idle && bStart === null) bStart = p.ts;
@@ -1857,7 +1880,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const p = series[i];
           const x = xOf(p.ts);
           const y = yOf(p[key]);
-          const breakGap = i > 0 && p.gapBeforeSec > 300;
+          const breakGap = i > 0 && Boolean(p.offlineGap);
           const breakRst = i > 0 && resetFlagKey && p[resetFlagKey];
           if (breakGap || breakRst) {
             flushSeg();
@@ -2280,7 +2303,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cR = diag.cgRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const poolsTxt = (diag.poolKeys && diag.poolKeys.length) ? diag.poolKeys.join(', ') : '-';
       const rows = [
-        [t.diagVer, `v${diag.version || '0.2.2'}`],
+        [t.diagVer, `v${diag.version || '0.2.3'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagBill, `${diag.billingMode || '-'}${diag.plan ? ' (' + diag.plan + ')' : ''}`],
         [t.diagPreset, t.diagPresetVal(activePreset)],

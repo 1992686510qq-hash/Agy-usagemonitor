@@ -639,14 +639,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.2")
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.3")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.2.2", res["content"])
+            self.assertIn("0.2.3", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -707,9 +707,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.2.2/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.2.2/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.2.2/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.2.3/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.2.3/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.2.3/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1289,7 +1289,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.2")
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.3")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -1302,6 +1302,160 @@ class AgyUsageMonitorTests(unittest.TestCase):
         html = self.dashboard_ui.DASHBOARD_HTML
         for token in ("modelSortGroup", "btnModelSortQuota", "btnModelSortToken", "claude-bar-0", "modelsMetaSub", "ratePrev"):
             self.assertIn(token, html)
+
+    def test_overview_external_bursts_7d_returns_beyond_24h_cap(self):
+        now_ts = time.time()
+        resets_ok = {"g5": "2099-01-01T18:00:00Z", "gw": "2099-01-07T07:00:00Z", "c5": "", "cw": ""}
+        mon_rows = []
+        gw = 0.0
+        g5 = 0.0
+
+        # Seed 3 idle external bursts 2-5 days ago and 7 idle external bursts within the last 24h,
+        # spaced well over 20 minutes apart so each forms its own distinct burst event.
+        burst_offsets_sec = [
+            4 * 86400.0,
+            3 * 86400.0,
+            2 * 86400.0,
+            20 * 3600.0,
+            17 * 3600.0,
+            14 * 3600.0,
+            11 * 3600.0,
+            8 * 3600.0,
+            5 * 3600.0,
+            2 * 3600.0,
+        ]
+        # Start baseline just before oldest burst
+        base_ts = now_ts - burst_offsets_sec[0] - 120.0
+        mon_rows.append(
+            {
+                "ts": base_ts,
+                "iso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 1000.0,
+                "localActive": 0,
+                "g5": 0.0,
+                "gw": 0.0,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": dict(resets_ok),
+            }
+        )
+        for off_sec in burst_offsets_sec:
+            t_pre = now_ts - off_sec - 60.0
+            t_cur = now_ts - off_sec
+            mon_rows.append(
+                {
+                    "ts": t_pre,
+                    "iso": datetime.fromtimestamp(t_pre).astimezone().isoformat(timespec="seconds"),
+                    "ok": True,
+                    "idleSec": 1000.0,
+                    "localActive": 0,
+                    "g5": round(g5, 6),
+                    "gw": round(gw, 6),
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "events": [],
+                    "resets": dict(resets_ok),
+                }
+            )
+            g5 += 1.0
+            gw += 0.25
+            mon_rows.append(
+                {
+                    "ts": t_cur,
+                    "iso": datetime.fromtimestamp(t_cur).astimezone().isoformat(timespec="seconds"),
+                    "ok": True,
+                    "idleSec": 1060.0,
+                    "localActive": 0,
+                    "g5": round(g5, 6),
+                    "gw": round(gw, 6),
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "events": [],
+                    "resets": dict(resets_ok),
+                }
+            )
+            # Keep 5h window from crossing next 3h/day burst without spurious g5 noise
+            t_post = t_cur + 60.0
+            mon_rows.append(
+                {
+                    "ts": t_post,
+                    "iso": datetime.fromtimestamp(t_post).astimezone().isoformat(timespec="seconds"),
+                    "ok": True,
+                    "idleSec": 1120.0,
+                    "localActive": 0,
+                    "g5": round(g5, 6),
+                    "gw": round(gw, 6),
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "events": [],
+                    "resets": dict(resets_ok),
+                }
+            )
+
+        with open(self.paths.MONITOR_LOG, "w", encoding="utf-8") as f:
+            for r in mon_rows:
+                f.write(json.dumps(r) + "\n")
+
+        self.dashboard_data._clear_caches()
+        payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+        mon = payload["monitor"]
+        self.assertEqual(len(mon["externalBursts24h"]), 7)
+        self.assertEqual(len(mon["externalBursts7d"]), 10)
+
+        html = self.dashboard_ui.DASHBOARD_HTML
+        self.assertIn("burstsMetaSub", html)
+        self.assertIn(".burst-list.scrollable", html)
+        self.assertNotIn("bursts.slice(0, 6)", html)
+
+    def test_downsample_clean_series_preserves_true_offline_gap_without_stride_inflation(self):
+        t0 = 1796000000.0
+        clean_rows = []
+        ts = t0
+        for i in range(1200):
+            is_off = i == 600
+            gap = 7200.0 if is_off else (0.0 if i == 0 else 60.0)
+            if i > 0:
+                ts += gap
+            clean_rows.append(
+                {
+                    "ts": ts,
+                    "iso": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds"),
+                    "g5": 0.0,
+                    "gw": 0.0,
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "raw_g5": 0.0,
+                    "raw_gw": 0.0,
+                    "raw_cw": 0.0,
+                    "dg5": 0.0,
+                    "dgw": 0.0,
+                    "dc5": 0.0,
+                    "dcw": 0.0,
+                    "idle": False,
+                    "gap_sec": gap,
+                    "offline_gap": is_off,
+                    "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                    "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+                    "events": [],
+                }
+            )
+
+        pts = self.dashboard_data._downsample_clean_series(clean_rows, max_points=100)
+        off_indices = [idx for idx, p in enumerate(pts) if p["offlineGap"]]
+        self.assertEqual(len(off_indices), 1)
+        off_idx = off_indices[0]
+        self.assertEqual(pts[off_idx]["gapBeforeSec"], 7200.0)
+        self.assertGreater(off_idx, 0)
+        self.assertAlmostEqual(pts[off_idx]["ts"] - pts[off_idx - 1]["ts"], 7200.0, places=3)
+        for idx, p in enumerate(pts):
+            if idx != off_idx:
+                self.assertLessEqual(p["gapBeforeSec"], 60.0)
+
+        html = self.dashboard_ui.DASHBOARD_HTML
+        self.assertIn("p.offlineGap", html)
+        self.assertNotIn("p.gapBeforeSec > 300", html)
 
 
 if __name__ == "__main__":
