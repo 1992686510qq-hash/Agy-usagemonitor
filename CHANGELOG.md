@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.4 (2026-12-06)
+
+### Fixed
+- **Byte-Offset Hook Token Capture & `(step_index, created_at)` Dedup (`src/hook.py`, `src/agy_usage.py`)**:
+  - Added `get_transcript_byte_offset()` and `startOffset` tracking in `PreInvocation` / `Stop` so `collect_turn_tokens()` reads newly appended transcript bytes directly, with automatic `[startTs, endTs]` time-window fallback on file truncation or legacy locks. This prevents `billedSteps: 0` when multi-client sessions (e.g., VS Code + Antigravity Desktop) roll back `step_index` in `transcript.jsonl`.
+  - Upgraded step deduplication from `step_index` to `(step_index, created_at)` and preserved file append order across `extract_tokens_by_window()`, `_collect_recorded_index()`, `_collect_untracked_from_transcript()`, `sync_untracked_transcripts()`, and `run_backfill()`, enabling lossless recovery of rolled-back turns without duplicating prior steps.
+
 ## v0.2.3 (2026-12-06)
 
 ### Fixed

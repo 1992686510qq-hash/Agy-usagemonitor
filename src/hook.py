@@ -98,7 +98,17 @@ def get_transcript_max_step(path):
     return max_step
 
 
-def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None):
+def get_transcript_byte_offset(path):
+    """Return current byte size of transcript.jsonl, or 0 if absent."""
+    if not path or not os.path.isfile(path):
+        return 0
+    try:
+        return int(os.path.getsize(path))
+    except OSError:
+        return 0
+
+
+def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None, start_offset=None):
     """Collect exact server-reported token counts across all billed steps in this turn."""
     empty = {
         "input": 0,
@@ -117,79 +127,114 @@ def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None)
     if not path or not os.path.isfile(path):
         return empty, []
 
-    use_step_idx = start_step_index is not None
-    min_step = int(start_step_index) if use_step_idx else -1
     min_epoch = (float(start_ts) - 2.5) if start_ts is not None else None
     max_epoch = (float(end_ts) + 2.5) if end_ts is not None else None
 
+    def _scan_lines(lines_iter, use_step_idx, min_step, ep_min, ep_max):
+        t_steps = []
+        seen_steps = set()
+        sw_calls = 0
+        err_steps = 0
+        sub_calls = 0
+        for line in lines_iter:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+
+            step_idx = obj.get("step_index")
+            if step_idx is None:
+                continue
+            step_idx = int(step_idx)
+            at_str = str(obj.get("created_at") or "").strip()
+            s_key = (step_idx, at_str) if at_str else step_idx
+            if s_key in seen_steps:
+                continue
+
+            if use_step_idx:
+                if step_idx <= min_step:
+                    continue
+            elif ep_min is not None or ep_max is not None:
+                c_epoch = parse_iso_epoch(at_str)
+                if c_epoch is None:
+                    continue
+                if ep_min is not None and c_epoch < ep_min:
+                    continue
+                if ep_max is not None and c_epoch > ep_max:
+                    continue
+
+            if str(obj.get("status") or "").upper() == "ERROR" or bool(obj.get("error")):
+                err_steps += 1
+            for tc in obj.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or tc.get("tool") or "").strip().lower()
+                if tname == "search_web":
+                    sw_calls += 1
+                elif tname == "invoke_subagent":
+                    sub_calls += 1
+
+            in_t = int(obj.get("input_tokens") or 0)
+            cr_t = int(obj.get("cache_read_tokens") or 0)
+            out_t = int(obj.get("output_tokens") or 0)
+            if in_t <= 0 and cr_t <= 0 and out_t <= 0:
+                continue
+            seen_steps.add(s_key)
+
+            step_rec = {
+                "step": step_idx,
+                "at": at_str,
+                "type": str(obj.get("type") or ""),
+                "in": in_t,
+                "cache": cr_t,
+                "out": out_t,
+            }
+            step_model = str(obj.get("model") or "").strip()
+            if step_model:
+                step_rec["model"] = step_model
+            t_steps.append(step_rec)
+        return t_steps, sw_calls, err_steps, sub_calls
+
     token_steps = []
-    seen_steps = set()
     search_web_calls = 0
     error_steps = 0
     subagent_calls = 0
 
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
+        used_offset = False
+        if start_offset is not None:
+            off_val = int(start_offset)
+            f_size = os.path.getsize(path)
+            if 0 <= off_val <= f_size:
+                with open(path, "rb") as bf:
+                    bf.seek(off_val)
+                    chunk_lines = bf.read().decode("utf-8", errors="replace").splitlines()
+                token_steps, search_web_calls, error_steps, subagent_calls = _scan_lines(
+                    chunk_lines, False, -1, None, None
+                )
+                used_offset = True
 
-                step_idx = obj.get("step_index")
-                if step_idx is None:
-                    continue
-                step_idx = int(step_idx)
-                if step_idx in seen_steps:
-                    continue
-
-                if use_step_idx:
-                    if step_idx <= min_step:
-                        continue
-                else:
-                    c_epoch = parse_iso_epoch(obj.get("created_at"))
-                    if c_epoch is None:
-                        continue
-                    if min_epoch is not None and c_epoch < min_epoch:
-                        continue
-                    if max_epoch is not None and c_epoch > max_epoch:
-                        continue
-
-                if str(obj.get("status") or "").upper() == "ERROR" or bool(obj.get("error")):
-                    error_steps += 1
-                for tc in obj.get("tool_calls") or []:
-                    if not isinstance(tc, dict):
-                        continue
-                    tname = str(tc.get("name") or tc.get("tool") or "").strip().lower()
-                    if tname == "search_web":
-                        search_web_calls += 1
-                    elif tname == "invoke_subagent":
-                        subagent_calls += 1
-
-                in_t = int(obj.get("input_tokens") or 0)
-                cr_t = int(obj.get("cache_read_tokens") or 0)
-                out_t = int(obj.get("output_tokens") or 0)
-                if in_t <= 0 and cr_t <= 0 and out_t <= 0:
-                    continue
-                seen_steps.add(step_idx)
-
-                step_rec = {
-                    "step": step_idx,
-                    "at": str(obj.get("created_at") or ""),
-                    "type": str(obj.get("type") or ""),
-                    "in": in_t,
-                    "cache": cr_t,
-                    "out": out_t,
-                }
-                step_model = str(obj.get("model") or "").strip()
-                if step_model:
-                    step_rec["model"] = step_model
-                token_steps.append(step_rec)
+        if not used_offset:
+            if start_offset is not None:
+                use_step_idx = False
+                min_step = -1
+            else:
+                use_step_idx = start_step_index is not None
+                min_step = int(start_step_index) if use_step_idx else -1
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                token_steps, search_web_calls, error_steps, subagent_calls = _scan_lines(
+                    f, use_step_idx, min_step, min_epoch, max_epoch
+                )
+            if use_step_idx and not token_steps and min_epoch is not None:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    token_steps, search_web_calls, error_steps, subagent_calls = _scan_lines(
+                        f, False, -1, min_epoch, max_epoch
+                    )
     except Exception:
         return empty, []
 
@@ -200,7 +245,6 @@ def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None)
         out_empty["subagentCalls"] = subagent_calls
         return out_empty, []
 
-    token_steps.sort(key=lambda x: x["step"])
     total_in = sum(s["in"] for s in token_steps)
     total_cr = sum(s["cache"] for s in token_steps)
     total_out = sum(s["out"] for s in token_steps)
@@ -264,6 +308,7 @@ def handle_pre_invocation(payload):
     ws_path = str(workspaces[0] if workspaces else (payload.get("cwd") or "")).rstrip("/\\")
     ws_name = os.path.basename(ws_path) if ws_path else "-"
     start_step_idx = get_transcript_max_step(tp)
+    start_offset = get_transcript_byte_offset(tp)
 
     record = {
         "conversationId": conv_id,
@@ -272,6 +317,7 @@ def handle_pre_invocation(payload):
         "modelName": payload.get("modelName") or "auto",
         "transcriptPath": tp,
         "startStepIndex": start_step_idx,
+        "startOffset": start_offset,
         "startTs": now,
         "startIso": datetime.now().astimezone().isoformat(timespec="seconds"),
         "invocations": 1,
@@ -341,10 +387,13 @@ def handle_stop(payload):
         start_rec.get("transcriptPath") or resolve_transcript_path(payload, conv_id)
     )
     start_step_idx = start_rec.get("startStepIndex")
+    start_offset = start_rec.get("startOffset")
     tokens_summary, token_steps = collect_turn_tokens(
         tp,
         start_step_index=start_step_idx,
         start_ts=start_ts_val,
+        end_ts=end_ts,
+        start_offset=start_offset,
     )
     if tokens_summary["billedSteps"] < invocations and term_reason == "NO_TOOL_CALL":
         time.sleep(0.4)
@@ -352,6 +401,8 @@ def handle_stop(payload):
             tp,
             start_step_index=start_step_idx,
             start_ts=start_ts_val,
+            end_ts=time.time(),
+            start_offset=start_offset,
         )
 
     s_quota = start_rec.get("startQuota") or {}

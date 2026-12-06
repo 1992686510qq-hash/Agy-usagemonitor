@@ -2303,7 +2303,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cR = diag.cgRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const poolsTxt = (diag.poolKeys && diag.poolKeys.length) ? diag.poolKeys.join(', ') : '-';
       const rows = [
-        [t.diagVer, `v${diag.version || '0.2.3'}`],
+        [t.diagVer, `v${diag.version || '0.2.4'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagBill, `${diag.billingMode || '-'}${diag.plan ? ' (' + diag.plan + ')' : ''}`],
         [t.diagPreset, t.diagPresetVal(activePreset)],

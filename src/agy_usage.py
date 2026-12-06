@@ -431,6 +431,22 @@ def load_entries(ledger_path=LEDGER_PATH):
     return rows
 
 
+def _step_identity_key(step_idx, at_str=""):
+    s_num = int(step_idx)
+    at_s = str(at_str or "").strip()
+    return (s_num, at_s) if at_s else s_num
+
+
+def _is_step_excluded(step_idx, at_str, exclude_steps):
+    if not exclude_steps:
+        return False
+    s_num = int(step_idx)
+    if s_num in exclude_steps:
+        return True
+    at_s = str(at_str or "").strip()
+    return bool(at_s and (s_num, at_s) in exclude_steps)
+
+
 def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_steps=None):
     if not transcript_path or not os.path.isfile(transcript_path):
         return None, []
@@ -457,9 +473,11 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_st
                 if step_idx is None:
                     continue
                 step_idx = int(step_idx)
-                if step_idx in seen or (exclude_steps and step_idx in exclude_steps):
+                at_str = str(obj.get("created_at") or "").strip()
+                s_key = _step_identity_key(step_idx, at_str)
+                if s_key in seen or _is_step_excluded(step_idx, at_str, exclude_steps):
                     continue
-                c_ep = parse_iso_epoch(obj.get("created_at"))
+                c_ep = parse_iso_epoch(at_str)
                 if c_ep is None or c_ep < min_ep or c_ep > max_ep:
                     continue
 
@@ -479,10 +497,10 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_st
                 out_t = int(obj.get("output_tokens") or 0)
                 if in_t <= 0 and cr_t <= 0 and out_t <= 0:
                     continue
-                seen.add(step_idx)
+                seen.add(s_key)
                 step_rec = {
                     "step": step_idx,
-                    "at": str(obj.get("created_at") or ""),
+                    "at": at_str,
                     "type": str(obj.get("type") or ""),
                     "in": in_t,
                     "cache": cr_t,
@@ -498,7 +516,6 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_st
     if not token_steps:
         return None, []
 
-    token_steps.sort(key=lambda x: x["step"])
     total_in = sum(s["in"] for s in token_steps)
     total_cr = sum(s["cache"] for s in token_steps)
     total_out = sum(s["out"] for s in token_steps)
@@ -614,7 +631,7 @@ def _collect_recorded_index(rows):
                 for s in tsteps:
                     if isinstance(s, dict) and s.get("step") is not None:
                         try:
-                            s_set.add(int(s["step"]))
+                            s_set.add(_step_identity_key(s["step"], s.get("at") or ""))
                         except (TypeError, ValueError):
                             pass
         else:
@@ -669,7 +686,6 @@ def _build_synced_turn_entry(conv_uuid, group_items, workspace):
     if not token_steps or not step_epochs:
         return None
 
-    token_steps.sort(key=lambda x: x["step"])
     s_ep = min(step_epochs)
     e_ep = max(step_epochs)
     total_in = sum(s["in"] for s in token_steps)
@@ -712,7 +728,8 @@ def _build_synced_turn_entry(conv_uuid, group_items, workspace):
 
 
 def _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, workspace):
-    parsed_by_step = {}
+    parsed = []
+    last_by_step = {}
     try:
         with open(tp, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -729,16 +746,15 @@ def _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, works
                     step_idx = int(obj["step_index"])
                 except (TypeError, ValueError):
                     continue
-                prev_it = parsed_by_step.get(step_idx)
+                at_str = str(obj.get("created_at") or "").strip()
                 in_t = int(obj.get("input_tokens") or 0)
                 cr_t = int(obj.get("cache_read_tokens") or 0)
                 out_t = int(obj.get("output_tokens") or 0)
                 billed = (in_t > 0 or cr_t > 0 or out_t > 0)
-                if prev_it is not None and (prev_it["billed"] or not billed):
-                    continue
-                ep = parse_iso_epoch(obj.get("created_at"))
-                parsed_by_step[step_idx] = {
+                ep = parse_iso_epoch(at_str)
+                item = {
                     "step": step_idx,
+                    "at": at_str,
                     "ep": ep,
                     "type": str(obj.get("type") or ""),
                     "billed": billed,
@@ -747,14 +763,35 @@ def _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, works
                     "out": out_t,
                     "obj": obj,
                 }
+                prev_pos = last_by_step.get(step_idx)
+                if prev_pos is not None:
+                    prev_it = parsed[prev_pos]
+                    same_instance = (
+                        (at_str and at_str == prev_it["at"])
+                        or (
+                            not prev_it["billed"]
+                            and billed
+                            and (
+                                ep is None
+                                or prev_it["ep"] is None
+                                or abs(ep - prev_it["ep"]) <= 60.0
+                            )
+                        )
+                        or (not at_str and not prev_it["at"])
+                    )
+                    if same_instance:
+                        if prev_it["billed"] or not billed:
+                            continue
+                        parsed[prev_pos] = item
+                        continue
+                last_by_step[step_idx] = len(parsed)
+                parsed.append(item)
     except Exception:
         return []
 
-    parsed = list(parsed_by_step.values())
     if not parsed:
         return []
 
-    parsed.sort(key=lambda x: x["step"])
     user_epoch = 0
     for it in parsed:
         if it["type"] == "USER_INPUT":
@@ -769,7 +806,7 @@ def _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, works
         st_idx = it["step"]
         ep = it["ep"]
         if it["billed"]:
-            already_recorded = (st_idx in rec_steps) or (
+            already_recorded = _is_step_excluded(st_idx, it["at"], rec_steps) or (
                 ep is not None and any(ws <= ep <= we for ws, we in rec_wins)
             )
             if already_recorded:
@@ -949,15 +986,15 @@ def sync_untracked_transcripts(
             seen_s.update(latest_steps_map.get(cuuid, ()))
             seen_s.update(latest_steps_map.get(cid, ()))
             wins = list(latest_wins_map.get(cuuid, ())) + list(latest_wins_map.get(cid, ()))
-            ent_steps = [int(s["step"]) for s in (ent.get("tokenSteps") or [])]
-            if any(st in seen_s for st in ent_steps):
+            ent_tsteps = ent.get("tokenSteps") or []
+            if any(_is_step_excluded(s["step"], s.get("at") or "", seen_s) for s in ent_tsteps):
                 continue
             mid_ep = ent["ts"]
             if any(ws_a <= mid_ep <= ws_b for ws_a, ws_b in wins):
                 continue
             final_new.append(ent)
-            for st in ent_steps:
-                latest_steps_map.setdefault(cuuid, set()).add(st)
+            for s in ent_tsteps:
+                latest_steps_map.setdefault(cuuid, set()).add(_step_identity_key(s["step"], s.get("at") or ""))
 
         if not final_new:
             return {"addedTurns": 0, "addedSteps": 0, "scannedFiles": scanned_files}
@@ -1066,9 +1103,9 @@ def run_backfill():
             r["tokenSteps"] = matched_steps
             for st_item in matched_steps:
                 if isinstance(st_item, dict) and st_item.get("step") is not None:
-                    s_num = int(st_item["step"])
-                    rec_steps_map.setdefault(matched_uuid, set()).add(s_num)
-                    rec_steps_map.setdefault(short_id, set()).add(s_num)
+                    s_key = _step_identity_key(st_item["step"], st_item.get("at") or "")
+                    rec_steps_map.setdefault(matched_uuid, set()).add(s_key)
+                    rec_steps_map.setdefault(short_id, set()).add(s_key)
             updated += 1
         else:
             unmatched += 1

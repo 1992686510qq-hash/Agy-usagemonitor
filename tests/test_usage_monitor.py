@@ -639,14 +639,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.3")
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.4")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.2.3", res["content"])
+            self.assertIn("0.2.4", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -707,9 +707,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.2.3/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.2.3/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.2.3/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.2.4/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.2.4/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.2.4/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1289,7 +1289,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.3")
+        self.assertEqual(payload["diagnostics"]["version"], "0.2.4")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -1456,6 +1456,129 @@ class AgyUsageMonitorTests(unittest.TestCase):
         html = self.dashboard_ui.DASHBOARD_HTML
         self.assertIn("p.offlineGap", html)
         self.assertNotIn("p.gapBeforeSec > 300", html)
+
+    def test_step_index_rollback_hook_offset_backfill_and_transcript_sync(self):
+        brain_tmp = os.path.join(self.tmp.name, "brain_rollback")
+        conv_uuid = "roll1234-aaaa-bbbb-cccc-ddddeeeeffff"
+        conv_dir = os.path.join(brain_tmp, conv_uuid, ".system_generated", "logs")
+        os.makedirs(conv_dir, exist_ok=True)
+        tp = os.path.join(conv_dir, "transcript.jsonl")
+
+        now_ep = time.time() - 600.0
+        old_iso_33 = datetime.fromtimestamp(now_ep - 300.0).astimezone().isoformat(timespec="seconds")
+        old_iso_37 = datetime.fromtimestamp(now_ep - 290.0).astimezone().isoformat(timespec="seconds")
+        old_iso_98 = datetime.fromtimestamp(now_ep - 250.0).astimezone().isoformat(timespec="seconds")
+        new_iso_33 = datetime.fromtimestamp(now_ep - 100.0).astimezone().isoformat(timespec="seconds")
+        new_iso_37 = datetime.fromtimestamp(now_ep - 95.0).astimezone().isoformat(timespec="seconds")
+        new_iso_50 = datetime.fromtimestamp(now_ep - 30.0).astimezone().isoformat(timespec="seconds")
+
+        with open(tp, "w", encoding="utf-8") as f:
+            for st, at_s, in_t in ((33, old_iso_33, 10000), (37, old_iso_37, 12000), (98, old_iso_98, 15000)):
+                f.write(json.dumps({
+                    "step_index": st, "type": "PLANNER_RESPONSE", "created_at": at_s,
+                    "model": "gemini-4-neon-high", "input_tokens": in_t, "cache_read_tokens": 0, "output_tokens": 500,
+                }) + "\n")
+
+        hook_mod = sys.modules["hook"]
+        offset_before_rollback = hook_mod.get_transcript_byte_offset(tp)
+        max_step_before = hook_mod.get_transcript_max_step(tp)
+        self.assertEqual(max_step_before, 98)
+
+        # Append rolled-back steps (33, 37) and a later untracked rolled-back turn (50)
+        with open(tp, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 32, "type": "USER_INPUT", "created_at": new_iso_33}) + "\n")
+            f.write(json.dumps({
+                "step_index": 33, "type": "PLANNER_RESPONSE", "created_at": new_iso_33,
+                "model": "gemini-4-neon-high", "input_tokens": 21000, "cache_read_tokens": 0, "output_tokens": 300,
+            }) + "\n")
+            f.write(json.dumps({
+                "step_index": 37, "type": "PLANNER_RESPONSE", "created_at": new_iso_37,
+                "model": "gemini-4-neon-high", "input_tokens": 22000, "cache_read_tokens": 0, "output_tokens": 400,
+            }) + "\n")
+
+        # 1. Hook collect_turn_tokens with start_offset captures rolled-back steps
+        sum_off, steps_off = hook_mod.collect_turn_tokens(
+            tp, start_step_index=max_step_before, start_ts=now_ep - 105.0, end_ts=now_ep - 90.0, start_offset=offset_before_rollback
+        )
+        self.assertEqual(sum_off["billedSteps"], 2)
+        self.assertEqual(sum_off["input"], 43000)
+        self.assertEqual([s["step"] for s in steps_off], [33, 37])
+
+        # 2. Legacy lock fallback without start_offset also recovers rolled-back steps via time window
+        sum_fb, steps_fb = hook_mod.collect_turn_tokens(
+            tp, start_step_index=max_step_before, start_ts=now_ep - 105.0, end_ts=now_ep - 90.0, start_offset=None
+        )
+        self.assertEqual(sum_fb["billedSteps"], 2)
+        self.assertEqual([s["step"] for s in steps_fb], [33, 37])
+
+        # 3. Backfill recovers a 0-token turn whose rolled-back steps collide on step_index with earlier recorded steps
+        ledger_rows = [
+            {
+                "ts": now_ep - 245.0,
+                "startTs": now_ep - 305.0,
+                "startIso": old_iso_33,
+                "endIso": old_iso_98,
+                "conversationId": conv_uuid[:8],
+                "conversationUuid": conv_uuid,
+                "workspace": "RollbackWS",
+                "model": "gemini-4-neon-high",
+                "invocations": 3,
+                "status": "ok",
+                "tokens": {"input": 37000, "cacheRead": 0, "output": 1500, "billedSteps": 3, "stepStart": 33, "stepEnd": 98, "models": ["gemini-4-neon-high"], "searchWebCalls": 0, "errorSteps": 0, "subagentCalls": 0},
+                "tokenSteps": [
+                    {"step": 33, "at": old_iso_33, "type": "PLANNER_RESPONSE", "in": 10000, "cache": 0, "out": 500, "model": "gemini-4-neon-high"},
+                    {"step": 37, "at": old_iso_37, "type": "PLANNER_RESPONSE", "in": 12000, "cache": 0, "out": 500, "model": "gemini-4-neon-high"},
+                    {"step": 98, "at": old_iso_98, "type": "PLANNER_RESPONSE", "in": 15000, "cache": 0, "out": 500, "model": "gemini-4-neon-high"},
+                ],
+                "pools": {},
+            },
+            {
+                "ts": now_ep - 90.0,
+                "startTs": now_ep - 105.0,
+                "startIso": new_iso_33,
+                "endIso": new_iso_37,
+                "conversationId": conv_uuid[:8],
+                "conversationUuid": conv_uuid,
+                "workspace": "RollbackWS",
+                "model": "gemini-4-neon-high",
+                "invocations": 2,
+                "status": "ok",
+                "tokens": {"input": 0, "cacheRead": 0, "output": 0, "billedSteps": 0},
+                "tokenSteps": [],
+                "pools": {},
+            },
+        ]
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            for r in ledger_rows:
+                f.write(json.dumps(r) + "\n")
+
+        # Also add an untracked rolled-back turn (step 50 < 98) in the transcript
+        with open(tp, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 49, "type": "USER_INPUT", "created_at": new_iso_50}) + "\n")
+            f.write(json.dumps({
+                "step_index": 50, "type": "PLANNER_RESPONSE", "created_at": new_iso_50,
+                "model": "gemini-4-neon-high", "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 200,
+            }) + "\n")
+        old_mtime = time.time() - 180.0
+        os.utime(tp, (old_mtime, old_mtime))
+
+        with mock.patch.object(self.agy_usage, "BRAIN_DIR", brain_tmp):
+            self.agy_usage.run_backfill()
+
+        updated_rows = self.agy_usage.load_entries(self.paths.LEDGER_PATH)
+        self.assertEqual(len(updated_rows), 3)
+        self.assertEqual(updated_rows[0]["tokens"]["billedSteps"], 3)
+        self.assertEqual(updated_rows[1]["tokens"]["billedSteps"], 2)
+        self.assertEqual(updated_rows[1]["tokens"]["input"], 43000)
+        self.assertEqual(updated_rows[2]["status"], "transcript_only")
+        self.assertEqual(updated_rows[2]["tokens"]["billedSteps"], 1)
+        self.assertEqual(updated_rows[2]["tokens"]["input"], 5000)
+
+        # Idempotent on re-run
+        res_again = self.agy_usage.sync_untracked_transcripts(
+            ledger_path=self.paths.LEDGER_PATH, brain_dir=brain_tmp, active_dir=self.paths.ACTIVE_DIR, min_age_sec=90.0
+        )
+        self.assertEqual(res_again["addedTurns"], 0)
 
 
 if __name__ == "__main__":
