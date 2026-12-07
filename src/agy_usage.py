@@ -34,6 +34,7 @@ from common import (
     pad_r,
     parse_iso_epoch,
     parse_local_naive,
+    repair_mojibake_text,
     safe_print,
 )
 from paths import (
@@ -3089,6 +3090,66 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg):
         print("* 对账修正：" + "；".join(notes) + "。")
 
 
+def repair_ledger_mojibake(ledger_path=LEDGER_PATH):
+    """
+    Losslessly repair UTF-8-as-GBK mojibake in `workspace` / `workspacePath` fields
+    inside `ledger.jsonl`, creating a timestamped backup before atomic rewrite.
+    """
+    if not ledger_path or not os.path.isfile(ledger_path):
+        return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+    changes = {}
+    new_lines = []
+    updated_rows = 0
+
+    with file_lock(ledger_path + ".lock", timeout_sec=10.0):
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+
+        for raw in raw_lines:
+            stripped = raw.rstrip("\r\n")
+            if not stripped.strip():
+                new_lines.append(stripped)
+                continue
+            try:
+                obj = json.loads(stripped)
+            except Exception:
+                new_lines.append(stripped)
+                continue
+            if not isinstance(obj, dict):
+                new_lines.append(stripped)
+                continue
+
+            row_changed = False
+            for field in ("workspace", "workspacePath"):
+                val = obj.get(field)
+                if isinstance(val, str) and val and val != "-":
+                    fixed = repair_mojibake_text(val)
+                    if fixed != val:
+                        obj[field] = fixed
+                        changes[(val, fixed)] = changes.get((val, fixed), 0) + 1
+                        row_changed = True
+            if row_changed:
+                updated_rows += 1
+                new_lines.append(json.dumps(obj, ensure_ascii=False))
+            else:
+                new_lines.append(stripped)
+
+        if updated_rows == 0:
+            return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = f"{ledger_path}.bak.{stamp}"
+        seq = 1
+        while os.path.exists(backup_path):
+            backup_path = f"{ledger_path}.bak.{stamp}.{seq}"
+            seq += 1
+        shutil.copy2(ledger_path, backup_path)
+        atomic_write_text(ledger_path, "\n".join(new_lines) + "\n")
+
+    return {"updatedRows": updated_rows, "backupPath": backup_path, "changes": changes}
+
+
 def print_footer_hint():
     print(
         "\nMore commands: `agy-usage --help`  "
@@ -3110,6 +3171,7 @@ def build_arg_parser():
         "  agy-usage --on / --off        Toggle conversation hook tracking\n"
         "  agy-usage --preset ultra_5x   Set cold-start model rate preset (Ultra 5x/20x only)\n"
         "  agy-usage --backfill          Backfill missing tokens/step models from transcripts\n"
+        "  agy-usage --repair-mojibake   Fix Windows GBK-decoded Chinese workspace names safely\n"
     )
     parser = argparse.ArgumentParser(
         prog="agy-usage",
@@ -3141,6 +3203,11 @@ def build_arg_parser():
     )
     g_maint.add_argument("--status", action="store_true", help="Show hook status and storage paths")
     g_maint.add_argument("--backfill", action="store_true", help="Backfill missing tokens from local transcripts")
+    g_maint.add_argument(
+        "--repair-mojibake",
+        action="store_true",
+        help="Repair Windows GBK-decoded Chinese workspace names in ledger.jsonl (creates backup)",
+    )
     return parser
 
 
@@ -3148,6 +3215,18 @@ def main():
     ensure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    if args.repair_mojibake:
+        res = repair_ledger_mojibake()
+        if res["updatedRows"] == 0:
+            safe_print("账本中未检测到需要修复的中文乱码项目名。")
+        else:
+            safe_print(
+                f"已无损修复 {res['updatedRows']} 条记录中的中文项目名乱码（原文件已备份至: {res['backupPath']}）。"
+            )
+            for (bad, good), cnt in sorted(res["changes"].items(), key=lambda kv: kv[1], reverse=True):
+                safe_print(f"  - {bad} -> {good} ({cnt} 处)")
+        return
 
     if args.monitor_watch or args.monitor or args.monitor_changes:
         import agy_monitor

@@ -665,3 +665,35 @@ def is_current_app_version_row(row, app_ver_info):
     except (TypeError, ValueError):
         return False
     return r_ts >= float(since_ts)
+
+
+def repair_mojibake_text(text):
+    """
+    Safely recover UTF-8 Chinese text mis-decoded as GBK/cp936 on Windows
+    (e.g., '鎴戠殑椤圭洰' -> '我的项目', '绀轰緥宸ョ▼' -> '示例工程') via strict round-trip validation.
+    Leaves pure ASCII, real existing paths, and valid Chinese text untouched.
+    """
+    if not text or not isinstance(text, str):
+        return text
+    if all(ord(ch) < 128 for ch in text):
+        return text
+    try:
+        if os.path.exists(text):
+            return text
+    except OSError:
+        pass
+    try:
+        raw_gbk = text.encode("gbk")
+        rec = raw_gbk.decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    if not rec or rec == text or len(rec) >= len(text):
+        return text
+    if not any("\u4e00" <= ch <= "\u9fff" for ch in rec):
+        return text
+    try:
+        if rec.encode("utf-8").decode("gbk") != text:
+            return text
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    return rec

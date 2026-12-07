@@ -1688,6 +1688,66 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertIn("gemini-4-hydrogen-tiered-high", out)
         self.assertIn("gemini-4-hydrogen-tiered-xhigh", out)
 
+    def test_repair_mojibake_and_hook_utf8_stdin(self):
+        self.assertEqual(self.common.repair_mojibake_text("鎴戠殑椤圭洰"), "我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("绀轰緥宸ョ▼"), "示例工程")
+        self.assertEqual(self.common.repair_mojibake_text("c:\\Users\\Admin\\Desktop\\鎴戠殑椤圭洰"), "c:\\Users\\Admin\\Desktop\\我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("我的项目"), "我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("normal-proj"), "normal-proj")
+
+        hook_mod = sys.modules["hook"]
+        pre_payload = {
+            "hookEventName": "PreInvocation",
+            "conversationId": "utf8conv-1234",
+            "workspacePaths": ["C:\\Users\\Admin\\Desktop\\我的项目"],
+            "modelName": "gemini-4-hydrogen-high",
+        }
+        raw_bytes = json.dumps(pre_payload, ensure_ascii=False).encode("utf-8")
+        fake_in = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="gbk", errors="replace")
+        fake_out = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_in), mock.patch.object(sys, "stdout", fake_out):
+            with mock.patch.object(hook_mod, "fetch_quota_best", return_value=({"source": "ls_rpc", "pools": {}}, 1)):
+                hook_mod.main()
+
+        active_path = os.path.join(self.paths.ACTIVE_DIR, "utf8conv-1234.json")
+        self.assertTrue(os.path.isfile(active_path))
+        with open(active_path, "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertEqual(rec["workspace"], "我的项目")
+
+    def test_cli_repair_mojibake(self):
+        self._seed_sample_logs()
+        bad_row = {
+            "ts": time.time(),
+            "startTs": time.time() - 5,
+            "startIso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "conversationId": "mojibake1",
+            "workspace": "鎴戠殑椤圭洰",
+            "workspacePath": "c:\\Users\\Admin\\Desktop\\鎴戠殑椤圭洰",
+            "model": "gemini-4-hydrogen-high",
+            "status": "ok",
+            "tokens": {"input": 100, "cacheRead": 0, "output": 10, "total": 110, "billedSteps": 1},
+            "pools": {},
+        }
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(bad_row, ensure_ascii=False) + "\n")
+
+        with mock.patch.object(sys, "argv", ["agy-usage", "--repair-mojibake"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.agy_usage.main()
+            rep_out = buf.getvalue()
+        self.assertIn("鎴戠殑椤圭洰 -> 我的项目", rep_out)
+        baks = [n for n in os.listdir(self.data_dir) if n.startswith("ledger.jsonl.bak.")]
+        self.assertEqual(len(baks), 1)
+
+        with mock.patch.object(sys, "argv", ["agy-usage", "--repair-mojibake"]):
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                self.agy_usage.main()
+            self.assertIn("未检测到", buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

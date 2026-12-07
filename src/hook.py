@@ -470,6 +470,12 @@ def handle_stop(payload):
 
 
 def main():
+    for _stream in (sys.stdin, sys.stdout):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     event_name = ""
     try:
         raw = sys.stdin.read()
