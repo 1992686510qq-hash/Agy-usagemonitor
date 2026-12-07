@@ -47,7 +47,10 @@ _CORR_TL_CACHE = {"key": None, "result": None}
 
 
 def _clear_caches():
-    agy_usage.clear_live_transcript_cache()
+    agy_usage.clear_shared_runtime_caches()
+    st_mod = sys.modules.get("session_telemetry")
+    if st_mod is not None and hasattr(st_mod, "clear_caches"):
+        st_mod.clear_caches()
     with _DATA_CACHE_LOCK:
         _MON_ROWS_CACHE["key"] = None
         _MON_ROWS_CACHE["rows"] = None
@@ -58,43 +61,17 @@ def _clear_caches():
 
 
 def _file_stat_key(path):
-    try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
-        return (real, st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
-    except OSError:
-        return None
+    return agy_usage._file_stat_key(path)
 
 
 def _load_monitor_rows_cached(monitor_log):
-    key = _file_stat_key(monitor_log)
-    if key is not None:
-        with _DATA_CACHE_LOCK:
-            if _MON_ROWS_CACHE["key"] == key and _MON_ROWS_CACHE["rows"] is not None:
-                return _MON_ROWS_CACHE["rows"]
-    rows = agy_monitor.load_monitor_rows(monitor_log)
-    if key is not None:
-        with _DATA_CACHE_LOCK:
-            _MON_ROWS_CACHE["key"] = key
-            _MON_ROWS_CACHE["rows"] = rows
-    return rows
+    return agy_usage.load_monitor_rows_cached(monitor_log)
 
 
 def _clean_monitor_timeline_cached(monitor_log, mon_all, five_h_to_weekly=0.25):
-    if not mon_all:
-        return []
-    stat_key = _file_stat_key(monitor_log)
-    cache_key = (stat_key, round(float(five_h_to_weekly), 6)) if stat_key is not None else None
-    if cache_key is not None:
-        with _DATA_CACHE_LOCK:
-            if _CLEAN_TL_CACHE["key"] == cache_key and _CLEAN_TL_CACHE["rows"] is not None:
-                return _CLEAN_TL_CACHE["rows"]
-    cleaned = agy_monitor.clean_monitor_timeline(mon_all, five_h_to_weekly=five_h_to_weekly)
-    if cache_key is not None:
-        with _DATA_CACHE_LOCK:
-            _CLEAN_TL_CACHE["key"] = cache_key
-            _CLEAN_TL_CACHE["rows"] = cleaned
-    return cleaned
+    return agy_usage.clean_monitor_timeline_cached(
+        monitor_log, mon_all=mon_all, five_h_to_weekly=five_h_to_weekly
+    )
 
 
 def _apply_token_corr_cached(
@@ -896,14 +873,24 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     if live:
         live_snap, live_ms = fetch_quota_best(timeout_sec=5.0)
 
-    mon_stat_key = _file_stat_key(MONITOR_LOG)
-    ledger_stat_key = _file_stat_key(LEDGER_PATH)
-    mon_all = _load_monitor_rows_cached(MONITOR_LOG)
-    base_clean = _clean_monitor_timeline_cached(MONITOR_LOG, mon_all, five_h_to_weekly=0.25)
-    ledger_rows = agy_usage.load_entries(LEDGER_PATH)
-    weekly_rates = {}
-    model_samples = {}
-    rate_schedules = {}
+    cal_snap = agy_usage.get_calibration_snapshot_cached(MONITOR_LOG, LEDGER_PATH)
+    mon_stat_key = cal_snap["monStatKey"]
+    ledger_stat_key = cal_snap["ledgerStatKey"]
+    mon_all = cal_snap["monAll"]
+    base_clean = cal_snap["baseClean"]
+    ledger_rows = cal_snap["ledgerRows"]
+    overlapping = cal_snap["overlapping"]
+    gem_ratio = cal_snap["gemRatio"]
+    gem_n = cal_snap["gemN"]
+    gem_cal = cal_snap["gemCal"]
+    cg_ratio = cal_snap["cgRatio"]
+    cg_n = cal_snap["cgN"]
+    cg_cal = cal_snap["cgCal"]
+    weekly_rates = cal_snap["weeklyRates"]
+    model_samples = cal_snap["modelSamples"]
+    rate_schedules = cal_snap["rateSchedules"]
+    five_h_to_w = 1.0 / gem_ratio
+
     days7_start = now - timedelta(days=7)
     quota_wk_start = agy_usage.detect_quota_week_start(
         ledger_rows, days7_start, monitor_rows=mon_all, pool_key="gemini_weekly", clean_rows=base_clean
@@ -913,24 +900,6 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     )
 
     if ledger_rows:
-        agy_usage.annotate_pool_anomalies(ledger_rows)
-        overlapping, all_clusters = agy_usage.build_overlap_clusters(ledger_rows)
-        gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
-            ledger_rows, monitor_rows=mon_all, pool="gemini", clean_rows=base_clean
-        )
-        cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
-            ledger_rows, monitor_rows=mon_all, pool="claude_gpt", clean_rows=base_clean
-        )
-        five_h_to_w = 1.0 / gem_ratio
-        weekly_rates, model_samples, rate_schedules = agy_usage.calibrate_weekly_model_rates(
-            ledger_rows,
-            overlapping,
-            all_clusters,
-            monitor_rows=mon_all,
-            clean_rows=base_clean,
-            gem_ratio=gem_ratio,
-            return_schedules=True,
-        )
         today_sum = agy_usage.summarize_period(
             ledger_rows,
             today_start,
@@ -966,13 +935,6 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         )
         missing_tok = sum(1 for r in ledger_rows if not (r.get("tokens") or {}).get("billedSteps"))
     else:
-        gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
-            [], monitor_rows=mon_all, pool="gemini", clean_rows=base_clean
-        )
-        cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
-            [], monitor_rows=mon_all, pool="claude_gpt", clean_rows=base_clean
-        )
-        five_h_to_w = 1.0 / gem_ratio
         today_sum = {
             "turns": 0, "steps": 0, "cg_turns": 0, "cg_steps": 0,
             "in_tok": 0, "cr_tok": 0, "out_tok": 0,
@@ -1251,6 +1213,8 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 "coveragePartial": bool(rec_wk_gem.get("coveragePartial")),
                 "coverageSinceIso": rec_wk_gem.get("coverageSinceIso") or rec_wk_gem["sinceIso"],
                 "claudeGptSince": rec_wk_cg["sinceIso"],
+                "claudeGptCoveragePartial": bool(rec_wk_cg.get("coveragePartial")),
+                "claudeGptCoverageSinceIso": rec_wk_cg.get("coverageSinceIso") or rec_wk_cg["sinceIso"],
                 "hasFallbackEst": rec_wk_gem["hasFallbackEst"],
                 "gemini": rec_wk_gem["gemini"],
                 "claude_gpt": rec_wk_cg["claude_gpt"],
@@ -1441,6 +1405,12 @@ def _get_session_telemetry_module():
     return session_telemetry
 
 
+def _parse_optional_int(val):
+    if val is None or val == "":
+        return None
+    return int(val)
+
+
 def perform_action(action, params=None):
     """Execute safe maintenance and read-only session telemetry actions triggered from the sidebar UI."""
     params = params or {}
@@ -1453,7 +1423,7 @@ def perform_action(action, params=None):
             sort_by=str(params.get("sortBy") or "tree_quota"),
             limit=int(params.get("limit") or 50),
             group_orphans=bool(params.get("groupOrphans", True)),
-            days=(int(params["days"]) if params.get("days") is not None else None),
+            days=_parse_optional_int(params.get("days")),
         )
     if action == "session_detail":
         st_mod = _get_session_telemetry_module()
@@ -1462,7 +1432,7 @@ def perform_action(action, params=None):
             window=str(params.get("window") or "all"),
             top_steps=int(params.get("topSteps") or 8),
             top_tools=int(params.get("topTools") or 12),
-            days=(int(params["days"]) if params.get("days") is not None else None),
+            days=_parse_optional_int(params.get("days")),
             group_orphans=bool(params.get("groupOrphans", True)),
         )
     if action == "export_summary":

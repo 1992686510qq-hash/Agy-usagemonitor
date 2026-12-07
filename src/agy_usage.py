@@ -45,6 +45,7 @@ from paths import (
     HOOKS_JSON_PATH,
     HOOK_KEY,
     LEDGER_PATH,
+    MONITOR_LOG,
 )
 
 POOL_KEYS = ("gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly")
@@ -648,6 +649,170 @@ def clear_live_transcript_cache():
     """Clear cached per-transcript parsed step list."""
     with _LIVE_TR_CACHE_LOCK:
         _LIVE_TR_CACHE.clear()
+
+
+_RUNTIME_CACHE_LOCK = threading.Lock()
+_MON_ROWS_CACHE = {"key": None, "rows": None}
+_CLEAN_TL_CACHE = {"key": None, "rows": None}
+_LEDGER_ANN_CACHE = {"key": None, "rows": None}
+_CAL_SNAP_CACHE = {"key": None, "snap": None}
+
+
+def _file_stat_key(path):
+    """Return `(realpath, mtime_ns, size, ino)` for cache invalidation, or `None`."""
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+        return (real, st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def clear_shared_runtime_caches():
+    """Clear shared L1 monitor, ledger, calibration, and live-transcript caches."""
+    clear_live_transcript_cache()
+    with _RUNTIME_CACHE_LOCK:
+        _MON_ROWS_CACHE["key"] = None
+        _MON_ROWS_CACHE["rows"] = None
+        _CLEAN_TL_CACHE["key"] = None
+        _CLEAN_TL_CACHE["rows"] = None
+        _LEDGER_ANN_CACHE["key"] = None
+        _LEDGER_ANN_CACHE["rows"] = None
+        _CAL_SNAP_CACHE["key"] = None
+        _CAL_SNAP_CACHE["snap"] = None
+
+
+def load_monitor_rows_cached(monitor_log=None):
+    """Load `monitor.jsonl` using the shared L1 stat-keyed cache."""
+    import agy_monitor
+
+    target = monitor_log or MONITOR_LOG
+    key = _file_stat_key(target)
+    if key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            if _MON_ROWS_CACHE["key"] == key and _MON_ROWS_CACHE["rows"] is not None:
+                return _MON_ROWS_CACHE["rows"]
+    rows = agy_monitor.load_monitor_rows(target)
+    if key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            _MON_ROWS_CACHE["key"] = key
+            _MON_ROWS_CACHE["rows"] = rows
+    return rows
+
+
+def clean_monitor_timeline_cached(monitor_log=None, mon_all=None, five_h_to_weekly=0.25):
+    """Denoise `monitor.jsonl` using the shared L1 stat-keyed cache."""
+    import agy_monitor
+
+    target = monitor_log or MONITOR_LOG
+    if mon_all is None:
+        mon_all = load_monitor_rows_cached(target)
+    if not mon_all:
+        return []
+    stat_key = _file_stat_key(target)
+    cache_key = (stat_key, round(float(five_h_to_weekly), 6)) if stat_key is not None else None
+    if cache_key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            if _CLEAN_TL_CACHE["key"] == cache_key and _CLEAN_TL_CACHE["rows"] is not None:
+                return _CLEAN_TL_CACHE["rows"]
+    cleaned = agy_monitor.clean_monitor_timeline(mon_all, five_h_to_weekly=five_h_to_weekly)
+    if cache_key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            _CLEAN_TL_CACHE["key"] = cache_key
+            _CLEAN_TL_CACHE["rows"] = cleaned
+    return cleaned
+
+
+def load_annotated_ledger_cached(ledger_path=None):
+    """Load `ledger.jsonl` and annotate pool anomalies once per file version."""
+    target = ledger_path or LEDGER_PATH
+    key = _file_stat_key(target)
+    if key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            if _LEDGER_ANN_CACHE["key"] == key and _LEDGER_ANN_CACHE["rows"] is not None:
+                return _LEDGER_ANN_CACHE["rows"]
+    rows = load_entries(target)
+    if rows:
+        annotate_pool_anomalies(rows)
+    if key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            _LEDGER_ANN_CACHE["key"] = key
+            _LEDGER_ANN_CACHE["rows"] = rows
+    return rows
+
+
+def get_calibration_snapshot_cached(monitor_log=None, ledger_path=None):
+    """
+    Return read-only shared L1 snapshot of monitor rows, cleaned timeline,
+    annotated ledger rows, 5h:weekly ratios, and calibrated model rates/schedules
+    keyed by `(mon_stat_key, ledger_stat_key)`.
+    """
+    mon_path = monitor_log or MONITOR_LOG
+    led_path = ledger_path or LEDGER_PATH
+    mon_key = _file_stat_key(mon_path)
+    led_key = _file_stat_key(led_path)
+    snap_key = (mon_key, led_key) if (mon_key is not None or led_key is not None) else None
+    if snap_key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            if _CAL_SNAP_CACHE["key"] == snap_key and _CAL_SNAP_CACHE["snap"] is not None:
+                return _CAL_SNAP_CACHE["snap"]
+
+    mon_all = load_monitor_rows_cached(mon_path)
+    base_clean = clean_monitor_timeline_cached(mon_path, mon_all=mon_all, five_h_to_weekly=0.25)
+    ledger_rows = load_annotated_ledger_cached(led_path)
+
+    if ledger_rows:
+        overlapping, all_clusters = build_overlap_clusters(ledger_rows)
+        gem_ratio, gem_n, gem_cal = estimate_five_h_ratio(
+            ledger_rows, monitor_rows=mon_all, pool="gemini", clean_rows=base_clean
+        )
+        cg_ratio, cg_n, cg_cal = estimate_five_h_ratio(
+            ledger_rows, monitor_rows=mon_all, pool="claude_gpt", clean_rows=base_clean
+        )
+        weekly_rates, model_samples, rate_schedules = calibrate_weekly_model_rates(
+            ledger_rows,
+            overlapping,
+            all_clusters,
+            monitor_rows=mon_all,
+            clean_rows=base_clean,
+            gem_ratio=gem_ratio,
+            return_schedules=True,
+        )
+    else:
+        overlapping, all_clusters = set(), []
+        gem_ratio, gem_n, gem_cal = estimate_five_h_ratio(
+            [], monitor_rows=mon_all, pool="gemini", clean_rows=base_clean
+        )
+        cg_ratio, cg_n, cg_cal = estimate_five_h_ratio(
+            [], monitor_rows=mon_all, pool="claude_gpt", clean_rows=base_clean
+        )
+        weekly_rates, model_samples, rate_schedules = {}, {}, {}
+
+    snap = {
+        "monStatKey": mon_key,
+        "ledgerStatKey": led_key,
+        "monAll": mon_all,
+        "baseClean": base_clean,
+        "ledgerRows": ledger_rows,
+        "overlapping": overlapping,
+        "allClusters": all_clusters,
+        "gemRatio": float(gem_ratio or DEFAULT_FIVE_H_RATIO),
+        "gemN": int(gem_n or 0),
+        "gemCal": bool(gem_cal),
+        "cgRatio": float(cg_ratio or DEFAULT_FIVE_H_RATIO),
+        "cgN": int(cg_n or 0),
+        "cgCal": bool(cg_cal),
+        "weeklyRates": weekly_rates,
+        "modelSamples": model_samples,
+        "rateSchedules": rate_schedules,
+    }
+    if snap_key is not None:
+        with _RUNTIME_CACHE_LOCK:
+            _CAL_SNAP_CACHE["key"] = snap_key
+            _CAL_SNAP_CACHE["snap"] = snap
+    return snap
 
 
 def _read_transcript_billed_steps_cached(tp, mtime_ns, size):
@@ -3231,8 +3396,17 @@ def reconcile_shared_pools(
         if ts_vals:
             first_mon_ts = min(ts_vals)
             if first_mon_ts > (s_ts + 300.0):
-                eff_since_dt = datetime.fromtimestamp(first_mon_ts)
-                coverage_partial = True
+                import agy_monitor
+
+                global_ts = [
+                    float(agy_monitor._row_ts(r))
+                    for r in (monitor_rows or [])
+                    if isinstance(r, dict) and r.get("ok") and agy_monitor.is_valid_ok_record(r)
+                ]
+                global_first_mon_ts = min(global_ts) if global_ts else None
+                if global_first_mon_ts is None or first_mon_ts <= (global_first_mon_ts + 1.0):
+                    eff_since_dt = datetime.fromtimestamp(first_mon_ts)
+                    coverage_partial = True
 
     period_sum = summarize_period(
         ledger_rows or [],
@@ -3338,6 +3512,63 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg, live_info=None):
     if notes:
         print("* 对账修正：" + "；".join(notes) + "。")
 
+
+def repair_ledger_mojibake(ledger_path=LEDGER_PATH):
+    """
+    Losslessly repair UTF-8-as-GBK mojibake in `workspace` / `workspacePath` fields
+    inside `ledger.jsonl`, creating a timestamped backup before atomic rewrite.
+    """
+    if not ledger_path or not os.path.isfile(ledger_path):
+        return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+    changes = {}
+    new_lines = []
+    updated_rows = 0
+
+    with file_lock(ledger_path + ".lock", timeout_sec=10.0):
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+
+        for raw in raw_lines:
+            stripped = raw.rstrip("\r\n")
+            if not stripped.strip():
+                new_lines.append(stripped)
+                continue
+            try:
+                obj = json.loads(stripped)
+            except Exception:
+                new_lines.append(stripped)
+                continue
+            if not isinstance(obj, dict):
+                new_lines.append(stripped)
+                continue
+
+            row_changed = False
+            for field in ("workspace", "workspacePath"):
+                val = obj.get(field)
+                if isinstance(val, str) and val and val != "-":
+                    fixed = repair_mojibake_text(val)
+                    if fixed != val:
+                        obj[field] = fixed
+                        changes[(val, fixed)] = changes.get((val, fixed), 0) + 1
+                        row_changed = True
+            if row_changed:
+                updated_rows += 1
+                new_lines.append(json.dumps(obj, ensure_ascii=False))
+            else:
+                new_lines.append(stripped)
+
+        if updated_rows == 0:
+            return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = f"{ledger_path}.bak.{stamp}"
+        seq = 1
+        while os.path.exists(backup_path):
+            backup_path = f"{ledger_path}.bak.{stamp}.{seq}"
+            seq += 1
+        shutil.copy2(ledger_path, backup_path)
+        atomic_write_text(ledger_path, "\n".join(new_lines) + "\n")
 
     return {"updatedRows": updated_rows, "backupPath": backup_path, "changes": changes}
 

@@ -1717,7 +1717,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         pre_payload = {
             "hookEventName": "PreInvocation",
             "conversationId": "utf8conv-1234",
-            "workspacePaths": ["C:\\Users\\Admin\\Desktop\\我的项目"],
+            "workspacePaths": [os.path.join(self.tmp.name, "我的项目")],
             "modelName": "gemini-4-hydrogen-high",
         }
         raw_bytes = json.dumps(pre_payload, ensure_ascii=False).encode("utf-8")
@@ -2238,6 +2238,131 @@ class AgyUsageMonitorTests(unittest.TestCase):
             d_out = buf4.getvalue()
         self.assertIn("会话精细剖析", d_out)
         self.assertIn("Sub Research", d_out)
+
+    def test_coverage_partial_ignores_overnight_sleep_with_prior_baseline(self):
+        now_dt = datetime.now()
+        today_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        if (now_dt - today_dt).total_seconds() < 900.0:
+            # Skip sleep-boundary check right at midnight; test using a synthetic since_dt
+            since_dt = now_dt - timedelta(hours=2)
+        else:
+            since_dt = today_dt
+
+        since_ts = since_dt.timestamp()
+        t_prior = since_ts - 3600.0
+        t_wake = since_ts + 600.0
+        gw_reset_iso = (now_dt + timedelta(days=5)).astimezone().isoformat(timespec="seconds")
+        g5_reset_iso = (now_dt + timedelta(hours=3)).astimezone().isoformat(timespec="seconds")
+
+        mon_rows = [
+            {
+                "ts": t_prior,
+                "iso": datetime.fromtimestamp(t_prior).astimezone().isoformat(timespec="seconds"),
+                "ok": True, "idleSec": 10.0, "localActive": 0, "changed": False,
+                "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [],
+                "resets": {"g5": g5_reset_iso, "gw": gw_reset_iso, "c5": "", "cw": ""},
+            },
+            {
+                "ts": t_wake,
+                "iso": datetime.fromtimestamp(t_wake).astimezone().isoformat(timespec="seconds"),
+                "ok": True, "idleSec": 0.0, "localActive": 1, "changed": True,
+                "g5": 2.0, "gw": 10.5, "c5": 0.0, "cw": 0.0, "events": [],
+                "resets": {"g5": g5_reset_iso, "gw": gw_reset_iso, "c5": "", "cw": ""},
+            },
+        ]
+        # Turn finished after since_dt but BEFORE t_wake
+        turn_ts = since_ts + 300.0
+        ledger_rows = [
+            {
+                "ts": turn_ts,
+                "startTs": turn_ts - 20.0,
+                "startIso": datetime.fromtimestamp(turn_ts - 20.0).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(turn_ts).astimezone().isoformat(timespec="seconds"),
+                "conversationId": "wake0001",
+                "workspace": "ProjSleep",
+                "model": "gemini-4-neon-xhigh",
+                "status": "ok",
+                "invocations": 1,
+                "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "total": 1000000, "billedSteps": 1},
+                "tokenSteps": [{"step": 0, "model": "gemini-4-neon-xhigh", "in": 1000000, "cache": 0, "out": 0}],
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": g5_reset_iso},
+                    "gemini_weekly": {"start": 10.0, "end": 10.5, "delta": 0.5, "reset": False, "resetsAt": gw_reset_iso},
+                },
+            }
+        ]
+        rec = self.agy_usage.reconcile_shared_pools(
+            ledger_rows, mon_rows, {"gemini-4-neon-xhigh": 0.5}, since_dt, five_h_to_weekly=0.25
+        )
+        self.assertFalse(rec["coveragePartial"])
+        self.assertAlmostEqual(rec["gemini"]["poolTotal"], 0.5, places=4)
+        self.assertAlmostEqual(rec["gemini"]["localEst"], 0.5, places=4)
+        self.assertAlmostEqual(rec["gemini"]["externalTotal"], 0.0, places=4)
+
+    def test_session_telemetry_step_index_rollback_and_corrupt_cache_rebuild(self):
+        self._seed_sample_logs()
+        now_ts = time.time()
+        at1 = datetime.fromtimestamp(now_ts - 120).astimezone().isoformat(timespec="seconds")
+        at2 = datetime.fromtimestamp(now_ts - 60).astimezone().isoformat(timespec="seconds")
+
+        root_cid = "aaaa1111-1111-4111-8111-111111111111"
+        child_cid = "bbbb2222-2222-4222-8222-222222222222"
+        for cid, steps in (
+            (
+                root_cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "created_at": at1, "content": "<USER_REQUEST>\nRollback root\n</USER_REQUEST>"},
+                    {"step_index": 1, "type": "GENERIC", "created_at": at1, "content": f'Created the following subagent:\n{{"conversationId": "{child_cid}"}}'},
+                ],
+            ),
+            (
+                child_cid,
+                [
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "created_at": at1, "model": "gemini-4-carbon-high", "input_tokens": 100000, "cache_read_tokens": 0, "output_tokens": 0},
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "created_at": at2, "model": "gemini-4-carbon-high", "input_tokens": 200000, "cache_read_tokens": 0, "output_tokens": 0},
+                ],
+            ),
+        ):
+            tdir = os.path.join(self.brain_dir, cid, ".system_generated", "logs")
+            os.makedirs(tdir, exist_ok=True)
+            with open(os.path.join(tdir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                for st in steps:
+                    f.write(json.dumps(st) + "\n")
+
+        # Write a corrupted cache missing "" at models[0]
+        with open(self.paths.SESSION_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"version": self.session_telemetry.CACHE_VERSION, "models": ["wrong-model"], "tools": [], "entries": {}}, f)
+
+        self.agy_usage.set_rate_preset("ultra_5x")
+        self.dashboard_data._clear_caches()
+        ov = self.session_telemetry.build_sessions_overview(window="7d", group_orphans=True)
+        root_item = next(s for s in ov["sessions"] if s["id"] == root_cid)
+        # Child had two rolled-back step_index=5 entries (100k + 200k = 300k), not overwritten
+        self.assertEqual(root_item["tree"]["steps"], 2)
+        self.assertEqual(root_item["tree"]["totTok"], 300000)
+        self.assertEqual(root_item["mainModel"], "gemini-4-carbon-high")
+        # Root has 0 self steps; child uses preset -> tree rateQuality must be 'preset'
+        self.assertEqual(root_item["tree"]["rateQuality"], "preset")
+
+    def test_shared_l1_calibration_cache_reuse_between_dashboard_and_sessions(self):
+        self._seed_session_telemetry_fixture()
+        self.dashboard_data._clear_caches()
+
+        orig_clean = self.agy_monitor.clean_monitor_timeline
+        orig_cal = self.agy_usage.calibrate_weekly_model_rates
+        with mock.patch.object(self.agy_monitor, "clean_monitor_timeline", wraps=orig_clean) as spy_clean, \
+             mock.patch.object(self.agy_usage, "calibrate_weekly_model_rates", wraps=orig_cal) as spy_cal:
+            self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+            self.session_telemetry.build_sessions_overview(window="week")
+            self.session_telemetry.build_session_detail("11111111", window="all")
+            self.assertEqual(spy_clean.call_count, 1)
+            self.assertEqual(spy_cal.call_count, 1)
+
+            # Explicit cache clear invalidates shared L1 cache
+            self.dashboard_data._clear_caches()
+            self.session_telemetry.build_sessions_overview(window="week")
+            self.assertEqual(spy_clean.call_count, 2)
+            self.assertEqual(spy_cal.call_count, 2)
 
 
 if __name__ == "__main__":

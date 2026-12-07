@@ -230,6 +230,7 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, payload)
                 return
             if path == "/api/sessions":
+                days_raw = data.get("days")
                 payload = session_telemetry.build_sessions_overview(
                     window=str(data.get("window") or "week"),
                     project=str(data.get("project") or ""),
@@ -237,17 +238,18 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
                     sort_by=str(data.get("sortBy") or "tree_quota"),
                     limit=int(data.get("limit") or 50),
                     group_orphans=bool(data.get("groupOrphans", True)),
-                    days=(int(data["days"]) if data.get("days") is not None else None),
+                    days=(int(days_raw) if days_raw not in (None, "") else None),
                 )
                 self._send_json(200, payload)
                 return
             if path == "/api/session_detail":
+                days_raw = data.get("days")
                 payload = session_telemetry.build_session_detail(
                     conv_id=str(data.get("id") or data.get("convId") or ""),
                     window=str(data.get("window") or "all"),
                     top_steps=int(data.get("topSteps") or 8),
                     top_tools=int(data.get("topTools") or 12),
-                    days=(int(data["days"]) if data.get("days") is not None else None),
+                    days=(int(days_raw) if days_raw not in (None, "") else None),
                     group_orphans=bool(data.get("groupOrphans", True)),
                 )
                 self._send_json(200, payload)

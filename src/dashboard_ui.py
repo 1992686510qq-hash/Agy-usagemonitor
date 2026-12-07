@@ -2050,7 +2050,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           let splitHint = `<span>${esc(p.cadence === '5h' ? t.rolling5h : t.weeklyPool)}</span>`;
           const wkRec = k === 'gemini_weekly' ? gemRec : (k === 'claude_gpt_weekly' ? cgRec : null);
           if (wkRec) {
-            const useMonTot = Number(wkRec.pendingPreReservation || 0) > 0.05 || Boolean(recWk.coveragePartial);
+            const isPartialPool = k === 'claude_gpt_weekly'
+              ? Boolean(recWk.claudeGptCoveragePartial !== undefined ? recWk.claudeGptCoveragePartial : recWk.coveragePartial)
+              : Boolean(recWk.coveragePartial);
+            const useMonTot = Number(wkRec.pendingPreReservation || 0) > 0.05 || isPartialPool;
             const baseTot = useMonTot ? Number(wkRec.poolTotal || 0) : used;
             const loc = Math.min(baseTot, Number(wkRec.localEst || 0));
             const ext = Math.max(0, baseTot - loc);
@@ -2127,12 +2130,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       };
 
       const liveOv = d.liveOverlay || {};
+      const liveEstTot = Number(liveOv.estGw || 0) + Number(liveOv.estCw || 0);
       const recNotes = [t.recNote];
       if (recWk.coveragePartial && recWk.coverageSinceIso) {
         recNotes.push(t.covPartialNote(recWk.coverageSinceIso.slice(5, 16)));
       }
-      if (Number(liveOv.estGw || 0) >= 0.001) {
-        recNotes.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, Number(liveOv.estGw).toFixed(2)));
+      if (liveEstTot >= 0.001) {
+        recNotes.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, liveEstTot.toFixed(2)));
       } else if (Number(liveOv.activeHooks || 0) > 0 && Number(liveOv.uncalibratedTok || 0) > 0) {
         recNotes.push(t.uncalOverlayNote(fmtTok(liveOv.uncalibratedTok)));
       } else if (Number(liveOv.uncalibratedTok || 0) > 1000000) {
@@ -2144,9 +2148,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (Number(gemRec.pendingPreReservation || 0) > 0.05) {
         recNotes.push(t.pendingPreresNote(Number(gemRec.pendingPreReservation).toFixed(2)));
       }
+      const cgPartial = Boolean(
+        recWk.claudeGptCoveragePartial !== undefined ? recWk.claudeGptCoveragePartial : recWk.coveragePartial
+      );
       document.getElementById('reconcileCard').innerHTML =
         renderRecBlock(t.gemWeekTitle, gemRec, (pools.gemini_weekly || {}).used, recWk.hasFallbackEst, recWk.coveragePartial) +
-        renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false, recWk.coveragePartial) +
+        renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false, cgPartial) +
         `<div class="rec-note">${esc(recNotes.join(' · '))}</div>`;
 
       renderBurstsFeed(d);
@@ -2590,8 +2597,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const hintEl = document.getElementById('barOverlayHint');
       if (hintEl) {
         const parts = [];
-        if (Number(liveOv.estGw || 0) >= 0.001) {
-          parts.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, Number(liveOv.estGw).toFixed(2)));
+        const liveEstTot = Number(liveOv.estGw || 0) + Number(liveOv.estCw || 0);
+        if (liveEstTot >= 0.001) {
+          parts.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, liveEstTot.toFixed(2)));
         }
         if (Number(liveOv.uncalibratedTok || 0) > 1000000) {
           parts.push(t.uncalOverlayNote(fmtTok(liveOv.uncalibratedTok)));
@@ -3126,17 +3134,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     async function loadSessionDetail(convId) {
+      const reqWin = sessWindow;
+      const reqOrph = sessGroupOrphans;
       try {
         const det = await postSessionApi('/api/session_detail', 'session_detail', {
           id: convId,
-          window: sessWindow,
+          window: reqWin,
           topSteps: 5,
           topTools: 10,
-          groupOrphans: sessGroupOrphans,
+          groupOrphans: reqOrph,
         });
+        if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = det;
         if (sessOverviewData) renderSessionsPane(sessOverviewData);
       } catch (err) {
+        if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = { ok: false, error: err.message };
         if (sessOverviewData) renderSessionsPane(sessOverviewData);
       }

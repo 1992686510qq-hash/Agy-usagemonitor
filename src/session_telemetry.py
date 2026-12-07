@@ -36,7 +36,7 @@ def _fallback_file_lock(lock_path, timeout_sec=5.0):
 file_lock = getattr(_common, "file_lock", _fallback_file_lock)
 repair_mojibake_text = getattr(_common, "repair_mojibake_text", lambda s: "" if s is None else str(s))
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -63,6 +63,21 @@ _INTERESTING_LINE_MARKERS = (
 
 _MEM_CACHE_LOCK = threading.Lock()
 _MEM_CACHE_STATE = {"path": None, "mtime_ns": None, "size": None, "data": None}
+_DB_META_CACHE_LOCK = threading.Lock()
+_DB_META_CACHE = {"key": None, "summaries": None, "parents": None}
+
+
+def clear_caches():
+    """Clear in-memory session telemetry disk-cache mirror and DB metadata cache."""
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE_STATE["path"] = None
+        _MEM_CACHE_STATE["mtime_ns"] = None
+        _MEM_CACHE_STATE["size"] = None
+        _MEM_CACHE_STATE["data"] = None
+    with _DB_META_CACHE_LOCK:
+        _DB_META_CACHE["key"] = None
+        _DB_META_CACHE["summaries"] = None
+        _DB_META_CACHE["parents"] = None
 
 
 def _empty_cache():
@@ -246,6 +261,19 @@ def _load_db_metadata(db_path):
     if not db_path or not os.path.isfile(db_path):
         return summaries, parents_tbl
 
+    db_key = (
+        agy_usage._file_stat_key(db_path),
+        agy_usage._file_stat_key(db_path + "-wal"),
+    )
+    if db_key[0] is not None:
+        with _DB_META_CACHE_LOCK:
+            if (
+                _DB_META_CACHE["key"] == db_key
+                and _DB_META_CACHE["summaries"] is not None
+                and _DB_META_CACHE["parents"] is not None
+            ):
+                return _DB_META_CACHE["summaries"], _DB_META_CACHE["parents"]
+
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     conn = None
     try:
@@ -311,6 +339,11 @@ def _load_db_metadata(db_path):
                 conn.close()
             except Exception:
                 pass
+    if db_key[0] is not None:
+        with _DB_META_CACHE_LOCK:
+            _DB_META_CACHE["key"] = db_key
+            _DB_META_CACHE["summaries"] = summaries
+            _DB_META_CACHE["parents"] = parents_tbl
     return summaries, parents_tbl
 
 
@@ -339,11 +372,11 @@ def _load_disk_cache(cache_path):
             isinstance(raw, dict)
             and raw.get("version") == CACHE_VERSION
             and isinstance(raw.get("models"), list)
+            and bool(raw["models"])
+            and raw["models"][0] == ""
             and isinstance(raw.get("tools"), list)
             and isinstance(raw.get("entries"), dict)
         ):
-            if not raw["models"] or raw["models"][0] != "":
-                raw["models"].insert(0, "")
             with _MEM_CACHE_LOCK:
                 _MEM_CACHE_STATE["path"] = key[0]
                 _MEM_CACHE_STATE["mtime_ns"] = key[1]
@@ -374,7 +407,8 @@ def _save_disk_cache(cache_path, cache_obj):
 
 def _parse_transcript_for_cache(conv_id, tp, model_idx_map, models_list, tool_idx_map, tools_list, mtime_ns, size):
     """Parse one `transcript.jsonl` into compact cached step tuples."""
-    parsed_by_step = {}
+    raw_steps = []
+    seen_pos = {}
     first_prompt = ""
     spawned = []
     spawned_seen = set()
@@ -455,13 +489,17 @@ def _parse_transcript_for_cache(conv_id, tp, model_idx_map, models_list, tool_id
                 if not billed_or_sig:
                     continue
 
-                prev = parsed_by_step.get(step_idx)
-                if prev is not None and (prev[3] > 0 or prev[4] > 0 or prev[5] > 0):
-                    continue
+                at_str = str(obj.get("created_at") or "").strip()
+                s_key = agy_usage._step_identity_key(step_idx, at_str)
+                pos = seen_pos.get(s_key)
+                if pos is not None:
+                    prev = raw_steps[pos]
+                    if prev[3] > 0 or prev[4] > 0 or prev[5] > 0:
+                        continue
 
                 m_name = str(obj.get("model") or "").strip()
                 t_ids = [_tool_id(tn) for tn in t_names]
-                parsed_by_step[step_idx] = [
+                rec = [
                     step_idx,
                     int(round(ep)) if ep is not None else 0,
                     m_name,
@@ -471,10 +509,13 @@ def _parse_transcript_for_cache(conv_id, tp, model_idx_map, models_list, tool_id
                     flags,
                     t_ids,
                 ]
+                if pos is not None:
+                    raw_steps[pos] = rec
+                else:
+                    seen_pos[s_key] = len(raw_steps)
+                    raw_steps.append(rec)
     except Exception:
         return None
-
-    raw_steps = sorted(parsed_by_step.values(), key=lambda x: x[0])
 
     # Backfill empty model on CHECKPOINT / ERROR steps using neighbor model
     first_nonempty_model = ""
@@ -607,37 +648,51 @@ def _discover_conv_ids(brain_dir, db_summaries, ledger_rows):
 
 def _get_calibration_context(ledger_rows=None):
     """Read-only snapshot of main monitor calibrated rates, ratios & quota week boundaries."""
-    rows = ledger_rows if ledger_rows is not None else agy_usage.load_entries()
-    mon_rows = agy_monitor.load_monitor_rows()
-    base_clean = agy_monitor.clean_monitor_timeline(mon_rows) if mon_rows else None
     rate_preset = agy_usage.get_rate_preset()
-
-    if rows:
-        agy_usage.annotate_pool_anomalies(rows)
-        overlapping, all_clusters = agy_usage.build_overlap_clusters(rows)
-        gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
-            rows, monitor_rows=mon_rows, pool="gemini", clean_rows=base_clean
-        )
-        cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
-            rows, monitor_rows=mon_rows, pool="claude_gpt", clean_rows=base_clean
-        )
-        weekly_rates, model_samples, rate_schedules = agy_usage.calibrate_weekly_model_rates(
-            rows,
-            overlapping,
-            all_clusters,
-            monitor_rows=mon_rows,
-            clean_rows=base_clean,
-            gem_ratio=gem_ratio,
-            return_schedules=True,
-        )
+    if ledger_rows is None:
+        snap = agy_usage.get_calibration_snapshot_cached(_paths.MONITOR_LOG, _paths.LEDGER_PATH)
+        rows = snap["ledgerRows"]
+        mon_rows = snap["monAll"]
+        base_clean = snap["baseClean"]
+        gem_ratio = snap["gemRatio"]
+        gem_n = snap["gemN"]
+        gem_cal = snap["gemCal"]
+        cg_ratio = snap["cgRatio"]
+        cg_n = snap["cgN"]
+        cg_cal = snap["cgCal"]
+        weekly_rates = snap["weeklyRates"]
+        model_samples = snap["modelSamples"]
+        rate_schedules = snap["rateSchedules"]
     else:
-        gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
-            [], monitor_rows=mon_rows, pool="gemini", clean_rows=base_clean
-        )
-        cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
-            [], monitor_rows=mon_rows, pool="claude_gpt", clean_rows=base_clean
-        )
-        weekly_rates, model_samples, rate_schedules = {}, {}, {}
+        rows = ledger_rows
+        mon_rows = agy_usage.load_monitor_rows_cached(_paths.MONITOR_LOG)
+        base_clean = agy_usage.clean_monitor_timeline_cached(_paths.MONITOR_LOG, mon_all=mon_rows) if mon_rows else None
+        if rows:
+            agy_usage.annotate_pool_anomalies(rows)
+            overlapping, all_clusters = agy_usage.build_overlap_clusters(rows)
+            gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
+                rows, monitor_rows=mon_rows, pool="gemini", clean_rows=base_clean
+            )
+            cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
+                rows, monitor_rows=mon_rows, pool="claude_gpt", clean_rows=base_clean
+            )
+            weekly_rates, model_samples, rate_schedules = agy_usage.calibrate_weekly_model_rates(
+                rows,
+                overlapping,
+                all_clusters,
+                monitor_rows=mon_rows,
+                clean_rows=base_clean,
+                gem_ratio=gem_ratio,
+                return_schedules=True,
+            )
+        else:
+            gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
+                [], monitor_rows=mon_rows, pool="gemini", clean_rows=base_clean
+            )
+            cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
+                [], monitor_rows=mon_rows, pool="claude_gpt", clean_rows=base_clean
+            )
+            weekly_rates, model_samples, rate_schedules = {}, {}, {}
 
     now = datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -987,9 +1042,9 @@ def _build_forest_and_metrics(
     ann_dir = _paths.ANNOTATIONS_DIR
     proj_dir = _paths.PROJECTS_DIR
 
-    rows = ledger_rows if ledger_rows is not None else (cal["rows"] if cal else agy_usage.load_entries())
     if cal is None:
-        cal = _get_calibration_context(ledger_rows=rows)
+        cal = _get_calibration_context(ledger_rows=ledger_rows)
+    rows = ledger_rows if ledger_rows is not None else cal["rows"]
 
     win_key, win_start_dt, cutoff_ts = _resolve_window(window, days, cal)
 
@@ -1198,11 +1253,16 @@ def _build_forest_and_metrics(
         sub_wk = 0.0
         sub_tok = 0
         tree_models = {m: d["totTok"] for m, d in nd["byModel"].items()}
+        child_quals = set()
 
         for ch_id in nd["childrenIds"]:
             if ch_id not in nodes:
                 continue
             ch_t = _compute_tree(ch_id, stack)
+            if ch_t["steps"] > 0 or ch_t["totTok"] > 0:
+                cq = ch_t.get("rateQuality")
+                if cq and cq != "none":
+                    child_quals.add(cq)
             t_steps += ch_t["steps"]
             t_in += ch_t["inTok"]
             t_cr += ch_t["crTok"]
@@ -1248,8 +1308,19 @@ def _build_forest_and_metrics(
             t_qual = "mixed"
         elif t_uncal > 0:
             t_qual = "uncalibrated"
+        elif s["steps"] > 0:
+            if s["rateQuality"] == "preset" or "preset" in child_quals:
+                t_qual = "preset"
+            elif s["rateQuality"] == "sibling" or "sibling" in child_quals:
+                t_qual = "sibling"
+            else:
+                t_qual = s["rateQuality"]
+        elif "preset" in child_quals:
+            t_qual = "preset"
+        elif "sibling" in child_quals:
+            t_qual = "sibling"
         else:
-            t_qual = s["rateQuality"] if s["steps"] > 0 else "calibrated"
+            t_qual = "calibrated"
 
         res = {
             "steps": t_steps,
@@ -1495,10 +1566,14 @@ def build_sessions_overview(
     proj_filter = repair_mojibake_text(str(project or "").strip())
     q_low = str(query or "").strip().lower()
 
+    def _has_project(ser_node, pname):
+        if ser_node["projectName"] == pname:
+            return True
+        return any(_has_project(ch, pname) for ch in (ser_node.get("children") or []))
+
     def _matches_node_tree(ser_node):
-        if proj_filter and ser_node["projectName"] != proj_filter:
-            if not any(ch["projectName"] == proj_filter for ch in ser_node.get("children") or []):
-                return False
+        if proj_filter and not _has_project(ser_node, proj_filter):
+            return False
         if not q_low:
             return True
         if (
