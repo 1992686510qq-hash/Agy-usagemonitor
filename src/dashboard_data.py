@@ -6,6 +6,7 @@ for the Antigravity Usage Monitor Extensions Web UI.
 Zero automatic disk report exports; zero external dependencies.
 """
 
+import importlib
 import io
 import os
 import sys
@@ -1354,9 +1355,49 @@ def _render_in_memory_summary(lang="zh-CN"):
     return "\n".join(lines) + "\n"
 
 
+_SESS_MOD_MTIME = None
+
+
+def _get_session_telemetry_module():
+    global _SESS_MOD_MTIME
+    import session_telemetry
+
+    fpath = getattr(session_telemetry, "__file__", None)
+    if fpath:
+        try:
+            mt = os.stat(fpath).st_mtime
+            if _SESS_MOD_MTIME is not None and mt > _SESS_MOD_MTIME:
+                session_telemetry = importlib.reload(session_telemetry)
+            _SESS_MOD_MTIME = mt
+        except Exception:
+            pass
+    return session_telemetry
+
+
 def perform_action(action, params=None):
-    """Execute safe maintenance actions triggered from the sidebar UI."""
+    """Execute safe maintenance and read-only session telemetry actions triggered from the sidebar UI."""
     params = params or {}
+    if action == "sessions_overview":
+        st_mod = _get_session_telemetry_module()
+        return st_mod.build_sessions_overview(
+            window=str(params.get("window") or "week"),
+            project=str(params.get("project") or ""),
+            query=str(params.get("query") or ""),
+            sort_by=str(params.get("sortBy") or "tree_quota"),
+            limit=int(params.get("limit") or 50),
+            group_orphans=bool(params.get("groupOrphans", True)),
+            days=(int(params["days"]) if params.get("days") is not None else None),
+        )
+    if action == "session_detail":
+        st_mod = _get_session_telemetry_module()
+        return st_mod.build_session_detail(
+            conv_id=str(params.get("id") or params.get("convId") or ""),
+            window=str(params.get("window") or "all"),
+            top_steps=int(params.get("topSteps") or 8),
+            top_tools=int(params.get("topTools") or 12),
+            days=(int(params["days"]) if params.get("days") is not None else None),
+            group_orphans=bool(params.get("groupOrphans", True)),
+        )
     if action == "export_summary":
         lang = str(params.get("lang") or "zh-CN")
         today_str = datetime.now().strftime("%Y-%m-%d")

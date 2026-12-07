@@ -27,6 +27,7 @@ if SRC_DIR not in sys.path:
 import agy_monitor
 import agy_usage
 import common
+import session_telemetry
 import dashboard_data
 import dashboard_ui
 from paths import DATA_DIR, PRELOAD_CANDIDATES, SIDECAR_STATE_PATH
@@ -37,11 +38,12 @@ TRANSCRIPT_SYNC_INTERVAL_SEC = 600.0
 _WEB_RELOAD_LOCK = threading.Lock()
 _WEB_MTIMES = {}
 _LAST_RELOAD_CHECK = 0.0
-_BACKEND_RELOAD_CHAIN = ("common", "agy_monitor", "agy_usage", "dashboard_data")
+_BACKEND_RELOAD_CHAIN = ("common", "agy_monitor", "agy_usage", "session_telemetry", "dashboard_data")
 _RELOAD_MODULES = {
     "common": common,
     "agy_monitor": agy_monitor,
     "agy_usage": agy_usage,
+    "session_telemetry": session_telemetry,
     "dashboard_data": dashboard_data,
     "dashboard_ui": dashboard_ui,
 }
@@ -225,6 +227,29 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
                 window = str(data.get("window") or "24h")
                 recent = int(data.get("recent") or 25)
                 payload = dashboard_data.build_dashboard_payload(window=window, recent_n=recent, live=True)
+                self._send_json(200, payload)
+                return
+            if path == "/api/sessions":
+                payload = session_telemetry.build_sessions_overview(
+                    window=str(data.get("window") or "week"),
+                    project=str(data.get("project") or ""),
+                    query=str(data.get("query") or ""),
+                    sort_by=str(data.get("sortBy") or "tree_quota"),
+                    limit=int(data.get("limit") or 50),
+                    group_orphans=bool(data.get("groupOrphans", True)),
+                    days=(int(data["days"]) if data.get("days") is not None else None),
+                )
+                self._send_json(200, payload)
+                return
+            if path == "/api/session_detail":
+                payload = session_telemetry.build_session_detail(
+                    conv_id=str(data.get("id") or data.get("convId") or ""),
+                    window=str(data.get("window") or "all"),
+                    top_steps=int(data.get("topSteps") or 8),
+                    top_tools=int(data.get("topTools") or 12),
+                    days=(int(data["days"]) if data.get("days") is not None else None),
+                    group_orphans=bool(data.get("groupOrphans", True)),
+                )
                 self._send_json(200, payload)
                 return
             if path == "/api/action":

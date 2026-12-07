@@ -4,15 +4,21 @@
 
 import hashlib
 import importlib
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
-from datetime import datetime
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -29,8 +35,13 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.data_dir = os.path.join(self.tmp.name, "data_runtime")
         self.plugin_dir = os.path.join(self.tmp.name, "plugin")
         self.hooks_path = os.path.join(self.plugin_dir, "hooks.json")
+        self.brain_dir = os.path.join(self.tmp.name, "brain")
+        self.conv_db_path = os.path.join(self.tmp.name, "conversation_summaries.db")
+        self.annotations_dir = os.path.join(self.tmp.name, "annotations")
+        self.projects_dir = os.path.join(self.tmp.name, "projects")
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.plugin_dir, exist_ok=True)
+        os.makedirs(self.brain_dir, exist_ok=True)
 
         self._old_env = {
             k: os.environ.get(k)
@@ -39,12 +50,19 @@ class AgyUsageMonitorTests(unittest.TestCase):
                 "AGY_USAGE_PLUGIN_DIR",
                 "AGY_HOOKS_JSON_PATH",
                 "AGY_BRAIN_DIR",
+                "AGY_CONV_DB_PATH",
+                "AGY_ANNOTATIONS_DIR",
+                "AGY_PROJECTS_DIR",
                 "AGY_USAGE_PROJECT_ROOT",
             )
         }
         os.environ["AGY_USAGE_DATA_DIR"] = self.data_dir
         os.environ["AGY_USAGE_PLUGIN_DIR"] = self.plugin_dir
         os.environ["AGY_HOOKS_JSON_PATH"] = self.hooks_path
+        os.environ["AGY_BRAIN_DIR"] = self.brain_dir
+        os.environ["AGY_CONV_DB_PATH"] = self.conv_db_path
+        os.environ["AGY_ANNOTATIONS_DIR"] = self.annotations_dir
+        os.environ["AGY_PROJECTS_DIR"] = self.projects_dir
         os.environ["AGY_USAGE_PROJECT_ROOT"] = REPO_ROOT
 
         for mod_name in (
@@ -53,6 +71,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             "agy_monitor",
             "agy_usage",
             "hook",
+            "session_telemetry",
             "dashboard_data",
             "dashboard_ui",
             "sidecar_daemon",
@@ -66,8 +85,10 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.common = sys.modules["common"]
         self.agy_monitor = sys.modules["agy_monitor"]
         self.agy_usage = sys.modules["agy_usage"]
+        self.session_telemetry = sys.modules["session_telemetry"]
         self.dashboard_data = sys.modules["dashboard_data"]
         self.dashboard_ui = sys.modules["dashboard_ui"]
+        self.sidecar_daemon = sys.modules["sidecar_daemon"]
 
     def tearDown(self):
         for k, v in self._old_env.items():
@@ -670,7 +691,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         with mock.patch("sidecar_daemon.importlib.reload", side_effect=_fake_reload):
             sidecar_daemon._maybe_reload_web_modules(force=True)
 
-        self.assertEqual(reloaded_names, ["agy_usage", "dashboard_data"])
+        self.assertEqual(reloaded_names, ["agy_usage", "session_telemetry", "dashboard_data"])
         self.assertNotIn("dashboard_ui", reloaded_names)
 
     def test_manage_install_uninstall_and_package_roundtrip(self):
@@ -1579,6 +1600,262 @@ class AgyUsageMonitorTests(unittest.TestCase):
             ledger_path=self.paths.LEDGER_PATH, brain_dir=brain_tmp, active_dir=self.paths.ACTIVE_DIR, min_age_sec=90.0
         )
         self.assertEqual(res_again["addedTurns"], 0)
+
+    def _seed_session_telemetry_fixture(self):
+        self._seed_sample_logs()
+        now_ts = time.time()
+        iso_recent = datetime.fromtimestamp(now_ts - 600).astimezone().isoformat(timespec="seconds")
+        iso_recent2 = datetime.fromtimestamp(now_ts - 500).astimezone().isoformat(timespec="seconds")
+        iso_old = datetime.fromtimestamp(now_ts - 15 * 86400).astimezone().isoformat(timespec="seconds")
+
+        os.makedirs(self.projects_dir, exist_ok=True)
+        os.makedirs(self.annotations_dir, exist_ok=True)
+
+        proj_demo_id = "ae3ba346-d261-4c06-a06c-f9a68a5ad8a9"
+        with open(os.path.join(self.projects_dir, f"{proj_demo_id}.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "id": proj_demo_id,
+                    "name": "我的项目",
+                    "projectResources": {
+                        "resources": [
+                            {
+                                "gitFolder": {
+                                    "folderUri": "file:///c%3A/Users/Demo/Projects/%E6%88%91%E7%9A%84%E9%A1%B9%E7%9B%AE",
+                                    "defaultBranch": "master",
+                                }
+                            }
+                        ]
+                    },
+                },
+                f,
+                ensure_ascii=False,
+            )
+
+        root_id = "11111111-1111-4111-8111-111111111111"
+        sub_db_id = "22222222-2222-4222-8222-222222222222"
+        sub_chain_id = "33333333-3333-4333-8333-333333333333"
+        sub_l2_id = "44444444-4444-4444-8444-444444444444"
+        bg_orphan_id = "55555555-5555-4555-8555-555555555555"
+
+        with open(os.path.join(self.annotations_dir, f"{root_id}.pbtxt"), "w", encoding="utf-8") as f:
+            f.write('title:"示例核心任务"  pinned:true\n')
+
+        conn = sqlite3.connect(self.conv_db_path)
+        conn.execute(
+            """CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT "",
+                preview text NOT NULL DEFAULT "",
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL,
+                status text NOT NULL DEFAULT "",
+                project_id text NOT NULL DEFAULT "",
+                agent_name text NOT NULL DEFAULT "",
+                parent_conversation_id text NOT NULL DEFAULT "",
+                nesting_depth integer NOT NULL DEFAULT 0,
+                last_user_input_time datetime NOT NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID"
+        )
+        rows_db = [
+            (root_id, "示例旧标题", "", 5, iso_recent, "", "", proj_demo_id, "", "", 0, iso_recent),
+            (sub_db_id, "Sub Research", "", 3, iso_recent2, "", "", proj_demo_id, "research", root_id, 1, iso_recent2),
+            (sub_chain_id, "", "", 2, iso_recent2, "", "", proj_demo_id, "browser", "", 0, iso_recent2),
+            (sub_l2_id, "Depth2 Worker", "", 1, iso_recent2, "", "", proj_demo_id, "translator", "", 2, iso_recent2),
+            (bg_orphan_id, "", "", 2, iso_recent, "", "", proj_demo_id, "self", "", 0, iso_recent),
+        ]
+        conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows_db)
+        conn.execute("INSERT INTO conversation_parents VALUES (?,?)", (sub_l2_id, sub_db_id))
+        conn.commit()
+        conn.close()
+
+        def _write_tr(cid, steps_list):
+            tdir = os.path.join(self.brain_dir, cid, ".system_generated", "logs")
+            os.makedirs(tdir, exist_ok=True)
+            tp = os.path.join(tdir, "transcript.jsonl")
+            with open(tp, "w", encoding="utf-8") as f:
+                for st in steps_list:
+                    f.write(json.dumps(st, ensure_ascii=False) + "\n")
+            return tp
+
+        _write_tr(
+            root_id,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": iso_old, "content": "<USER_REQUEST>\n老对话\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": iso_old, "model": "gemini-4-hydrogen-high", "input_tokens": 90000, "cache_read_tokens": 0, "output_tokens": 1000},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": iso_recent, "model": "gemini-4-hydrogen-high", "input_tokens": 100000, "cache_read_tokens": 200000, "output_tokens": 2000, "tool_calls": [{"name": "read_file"}, {"name": "call_mcp_tool", "args": {"ServerName": '"local-html-opener"', "ToolName": '"open_local_html"'}}]},
+                {"step_index": 3, "type": "CHECKPOINT", "created_at": iso_recent2, "input_tokens": 5000, "cache_read_tokens": 50000, "output_tokens": 500},
+                {"step_index": 4, "type": "GENERIC", "created_at": iso_recent2, "content": f'Created the following subagent:\n{{"conversationId": "{sub_chain_id}"}}'},
+            ],
+        )
+        _write_tr(
+            sub_db_id,
+            [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": iso_recent2, "model": "gemini-4-hydrogen-high", "input_tokens": 80000, "cache_read_tokens": 100000, "output_tokens": 3000, "tool_calls": [{"name": "run_command"}, {"name": "search_web"}]},
+                {"step_index": 1, "type": "ERROR_MESSAGE", "created_at": iso_recent2, "error": "EOF"},
+            ],
+        )
+        _write_tr(
+            sub_chain_id,
+            [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": iso_recent2, "model": "gemini-4-neon-xhigh", "input_tokens": 50000, "cache_read_tokens": 40000, "output_tokens": 1000, "tool_calls": [{"name": "read_file"}]},
+            ],
+        )
+        _write_tr(
+            sub_l2_id,
+            [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": iso_recent2, "model": "gemini-4-hydrogen-high", "input_tokens": 20000, "cache_read_tokens": 0, "output_tokens": 500, "tool_calls": [{"name": "write_file"}]},
+            ],
+        )
+        tr_bg = _write_tr(
+            bg_orphan_id,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": iso_recent, "content": "<USER_REQUEST>\n执行后台切片任务\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": iso_recent, "model": "gemini-4-hydrogen-high", "input_tokens": 30000, "cache_read_tokens": 10000, "output_tokens": 500, "tool_calls": [{"name": "run_command"}]},
+            ],
+        )
+        return {
+            "root_id": root_id,
+            "sub_db_id": sub_db_id,
+            "sub_chain_id": sub_chain_id,
+            "sub_l2_id": sub_l2_id,
+            "bg_orphan_id": bg_orphan_id,
+            "tr_bg": tr_bg,
+            "iso_recent": iso_recent,
+        }
+
+    def test_session_telemetry_tree_cache_and_non_interference(self):
+        ids = self._seed_session_telemetry_fixture()
+        self.dashboard_data._clear_caches()
+
+        def _sha(p):
+            with open(p, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+
+        mon_hash_before = _sha(self.paths.MONITOR_LOG)
+        led_hash_before = _sha(self.paths.LEDGER_PATH)
+        dash_before = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+
+        ov1 = self.session_telemetry.build_sessions_overview(window="7d", group_orphans=True)
+        self.assertEqual(ov1["cacheStats"]["reparsed"], 5)
+        self.assertTrue(os.path.isfile(self.paths.SESSION_CACHE_PATH))
+
+        # Second call hits cache with zero reparsing
+        ov2 = self.session_telemetry.build_sessions_overview(window="7d", group_orphans=True)
+        self.assertEqual(ov2["cacheStats"]["reparsed"], 0)
+        self.assertEqual(ov2["summary"]["rootSessions"], 1)
+        self.assertEqual(ov2["summary"]["subagentNodes"], 4)
+
+        root_item = next(s for s in ov2["sessions"] if s["id"] == ids["root_id"])
+        self.assertEqual(root_item["projectName"], "我的项目")
+        self.assertEqual(root_item["title"], "示例旧标题")
+        # 7d window excludes step 0/1 (`iso_old`); root has steps 2+3=2, sub_db=2(step0+error), sub_chain=1, sub_l2=1 -> tree steps=6
+        self.assertEqual(root_item["tree"]["steps"], 6)
+        self.assertGreater(root_item["tree"]["subagentSharePct"], 0.0)
+        child_ids = {c["id"]: c for c in root_item["children"]}
+        self.assertIn(ids["sub_db_id"], child_ids)
+        self.assertIn(ids["sub_chain_id"], child_ids)
+        self.assertEqual(child_ids[ids["sub_chain_id"]]["linkSource"], "transcript")
+        l2_children = [c["id"] for c in child_ids[ids["sub_db_id"]]["children"]]
+        self.assertIn(ids["sub_l2_id"], l2_children)
+
+        # Synthetic background group holds unparented self agent
+        bg_groups = [s for s in ov2["sessions"] if s["isSyntheticGroup"]]
+        self.assertEqual(len(bg_groups), 1)
+        self.assertEqual(bg_groups[0]["children"][0]["id"], ids["bg_orphan_id"])
+
+        # Read-only session_telemetry calls must not alter dashboard payloads
+        dash_before_tr_append = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+        self.assertEqual(dash_before["periods"], dash_before_tr_append["periods"])
+        self.assertEqual(dash_before["reconciliation"], dash_before_tr_append["reconciliation"])
+        self.assertEqual(dash_before["models"], dash_before_tr_append["models"])
+
+        # Cache invalidation when transcript file changes
+        time.sleep(0.02)
+        with open(ids["tr_bg"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": ids["iso_recent"], "model": "gemini-4-hydrogen-high", "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 200}) + "\n")
+        ov3 = self.session_telemetry.build_sessions_overview(window="7d", group_orphans=True)
+        self.assertEqual(ov3["cacheStats"]["reparsed"], 1)
+
+        # Detail view validates model breakdown, context health, MCP tool extraction & expensive steps
+        det = self.session_telemetry.build_session_detail(ids["root_id"][:8], window="7d", top_steps=5, top_tools=10)
+        self.assertTrue(det["ok"])
+        self.assertEqual(det["contextHealth"]["compactions"], 1)
+        self.assertEqual(det["contextHealth"]["errorSteps"], 1)
+        tool_names = {t["tool"] for t in det["tools"]}
+        self.assertIn("mcp:local-html-opener.open_local_html", tool_names)
+        self.assertIn("read_file", tool_names)
+        self.assertEqual(det["models"][0]["model"], "gemini-4-hydrogen-high")
+
+        # Strict non-interference checks on disk files
+        self.assertEqual(_sha(self.paths.MONITOR_LOG), mon_hash_before)
+        self.assertEqual(_sha(self.paths.LEDGER_PATH), led_hash_before)
+
+    def test_sidecar_sessions_endpoints_and_action_fallback(self):
+        ids = self._seed_session_telemetry_fixture()
+        self.sidecar_daemon.STATE.ui_token = "test-ui-tok-123"
+        server = self.sidecar_daemon.ReusableThreadingHTTPServer(("127.0.0.1", 0), self.sidecar_daemon.SidecarRequestHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            def _post(path, body, tok="test-ui-tok-123"):
+                headers = {"Content-Type": "application/json"}
+                if tok:
+                    headers["x-sidecar-token"] = tok
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _post("/api/sessions", {"window": "7d"}, tok="wrong")
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+
+            code, ov = _post("/api/sessions", {"window": "7d"})
+            self.assertEqual(code, 200)
+            self.assertTrue(ov["ok"])
+            self.assertGreaterEqual(len(ov["sessions"]), 1)
+
+            code_d, det = _post("/api/session_detail", {"id": ids["root_id"], "window": "all"})
+            self.assertEqual(code_d, 200)
+            self.assertTrue(det["ok"])
+
+            # Hot-reload action fallback routes
+            code_a, ov_a = _post("/api/action", {"action": "sessions_overview", "window": "7d"})
+            self.assertEqual(code_a, 200)
+            self.assertTrue(ov_a["ok"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            self.sidecar_daemon.STATE.ui_token = ""
+
+    def test_cli_sessions(self):
+        ids = self._seed_session_telemetry_fixture()
+        with mock.patch.object(sys, "argv", ["agy-usage", "--sessions", "--days", "7"]):
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                self.agy_usage.main()
+            s_out = buf3.getvalue()
+        self.assertIn("精细透视", s_out)
+        self.assertIn("我的项目", s_out)
+
+        with mock.patch.object(sys, "argv", ["agy-usage", "--session", ids["root_id"][:8]]):
+            buf4 = io.StringIO()
+            with redirect_stdout(buf4):
+                self.agy_usage.main()
+            d_out = buf4.getvalue()
+        self.assertIn("会话精细剖析", d_out)
+        self.assertIn("Sub Research", d_out)
 
 
 if __name__ == "__main__":
