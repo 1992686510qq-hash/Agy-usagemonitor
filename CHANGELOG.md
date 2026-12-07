@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1 (2026-12-07)
+
+### Fixed
+- **Sessions Tab English Localization (`src/dashboard_ui.py`, `tests/test_usage_monitor.py`)**:
+  - Preserved `id="optProjAll"` when `renderSessionsPane()` rebuilds `<select id="sessProjSelect">` options and added a null guard in `applyStaticI18n()`, preventing a `TypeError` that aborted language switching across the Sessions pane.
+  - Added localized `sessBgGroupTitle` (`Background / Workflow Agents (...)`) for synthetic unparented background-agent groups in English mode.
+  - Decoupled `renderSessionsPane(sessOverviewData)` from the `if (latestData)` guard in `renderAllFromLatest()` so Sessions re-renders cleanly on language change even before overview data loads.
+  - Added `test_dashboard_ui_sessions_i18n_and_opt_proj_all_safety` to verify `I18N` key parity, absence of CJK characters in English strings, `optProjAll` preservation, and DOM ID consistency.
+
 ## v0.3.0 (2026-12-07)
 
 ### Added

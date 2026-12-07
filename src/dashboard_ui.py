@@ -1407,6 +1407,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         sessLoadFail: m => `加载会话透视失败: ${m}`,
         sessProjMeta: (s, sub, st, tk) => `${s} 会话 / ${sub} 子代理 · ${st} 步 · ${tk}`,
         sessBgGroupBadge: '后台代理组',
+        sessBgGroupTitle: p => `后台/工作流代理 (${p})`,
         sessSubBadge: n => `${n} 子代理`,
         sessChainTag: '链',
         sessSubSharePill: p => `子代理 ${p}%`,
@@ -1625,6 +1626,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         sessLoadFail: m => `Failed to load sessions: ${m}`,
         sessProjMeta: (s, sub, st, tk) => `${s} roots / ${sub} sub · ${st} steps · ${tk}`,
         sessBgGroupBadge: 'BG Group',
+        sessBgGroupTitle: p => `Background / Workflow Agents (${p})`,
         sessSubBadge: n => `${n} sub`,
         sessChainTag: 'chain',
         sessSubSharePill: p => `Sub ${p}%`,
@@ -1750,7 +1752,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('optSortSub').textContent = t.optSortSub;
       document.getElementById('optSortTok').textContent = t.optSortTok;
       document.getElementById('optSortRec').textContent = t.optSortRec;
-      document.getElementById('optProjAll').textContent = t.optProjAll;
+      const optProjAll = document.getElementById('optProjAll');
+      if (optProjAll) optProjAll.textContent = t.optProjAll;
       document.getElementById('sessSearchInput').placeholder = t.sessSearchPh;
       document.getElementById('txtGroupOrphans').textContent = t.txtGroupOrphans;
       document.getElementById('secSessSummaryTitle').textContent = t.secSessSummaryTitle;
@@ -2751,7 +2754,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cR = diag.cgRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const poolsTxt = (diag.poolKeys && diag.poolKeys.length) ? diag.poolKeys.join(', ') : '-';
       const rows = [
-        [t.diagVer, `v${diag.version || '0.3.0'}`],
+        [t.diagVer, `v${diag.version || '0.3.1'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagBill, `${diag.billingMode || '-'}${diag.plan ? ' (' + diag.plan + ')' : ''}`],
         [t.diagPreset, t.diagPresetVal(activePreset)],
@@ -2772,13 +2775,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     function renderAllFromLatest() {
-      if (!latestData) return;
       const t = T();
-      document.getElementById('metaLine').textContent = t.updatedAt(latestData.generatedAt.slice(11, 19));
-      renderOverview(latestData);
-      renderMonitor(latestData);
-      renderLedger(latestData);
-      renderSettingsDiag(latestData);
+      if (latestData) {
+        document.getElementById('metaLine').textContent = t.updatedAt(latestData.generatedAt.slice(11, 19));
+        renderOverview(latestData);
+        renderMonitor(latestData);
+        renderLedger(latestData);
+        renderSettingsDiag(latestData);
+      }
       if (sessOverviewData) renderSessionsPane(sessOverviewData);
     }
 
@@ -3021,7 +3025,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const projSel = document.getElementById('sessProjSelect');
       if (projSel) {
         const curVal = sessProject;
-        projSel.innerHTML = `<option value="">${esc(t.optProjAll)} (${projects.length})</option>` + projects.map(p => (
+        projSel.innerHTML = `<option value="" id="optProjAll">${esc(t.optProjAll)} (${projects.length})</option>` + projects.map(p => (
           `<option value="${esc(p.project)}">${esc(fmtProjName(p.project))} (${p.weeklyPct > 1e-5 ? fmtSpend(p.weeklyPct, 3) : fmtTok(p.totTok)})</option>`
         )).join('');
         projSel.value = projects.some(p => p.project === curVal) ? curVal : '';
@@ -3077,7 +3081,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 ${chCount > 0 ? `<button class="btn btn-xs" data-toggle-expand="${esc(s.id)}">${isExp ? '▾' : '▸'} ${esc(t.sessSubBadge(tm.activeDescendantCount || chCount))}</button>` : ''}
                 ${s.isSyntheticGroup ? `<span class="pill off">${esc(t.sessBgGroupBadge)}</span>` : ''}
                 <span class="pill local">${esc(fmtProjName(s.projectName))}</span>
-                <span class="sess-title">${esc(s.title)}</span>
+                <span class="sess-title">${esc(s.isSyntheticGroup ? t.sessBgGroupTitle(fmtProjName(s.projectName)) : s.title)}</span>
                 <span class="sess-id">[${esc(s.shortId)}]</span>
                 ${subShareBadge}
                 ${uncalBadge}

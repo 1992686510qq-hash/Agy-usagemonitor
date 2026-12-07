@@ -660,14 +660,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.3.0")
+        self.assertEqual(payload["diagnostics"]["version"], "0.3.1")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.3.0", res["content"])
+            self.assertIn("0.3.1", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -728,9 +728,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.3.0/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.3.0/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.3.0/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.3.1/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.3.1/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.3.1/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1310,7 +1310,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.3.0")
+        self.assertEqual(payload["diagnostics"]["version"], "0.3.1")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -2363,6 +2363,38 @@ class AgyUsageMonitorTests(unittest.TestCase):
             self.session_telemetry.build_sessions_overview(window="week")
             self.assertEqual(spy_clean.call_count, 2)
             self.assertEqual(spy_cal.call_count, 2)
+
+    def test_dashboard_ui_sessions_i18n_and_opt_proj_all_safety(self):
+        import re
+        import dashboard_ui
+
+        html = dashboard_ui.DASHBOARD_HTML
+        m_i18n = re.search(
+            r"'zh-CN':\s*\{(.*?)\n      \},\s*\n      'en':\s*\{(.*?)\n      \},",
+            html,
+            re.S,
+        )
+        self.assertIsNotNone(m_i18n)
+        zh_block, en_block = m_i18n.group(1), m_i18n.group(2)
+        zh_keys = set(re.findall(r"^\s+([a-zA-Z0-9_]+):", zh_block, re.M))
+        en_keys = set(re.findall(r"^\s+([a-zA-Z0-9_]+):", en_block, re.M))
+        self.assertEqual(zh_keys, en_keys)
+        self.assertIn("sessBgGroupTitle", en_keys)
+        self.assertFalse(re.search(r"[\u4e00-\u9fff]", en_block))
+
+        self.assertIn('id="optProjAll"', html)
+        self.assertIn('<option value="" id="optProjAll">${esc(t.optProjAll)}', html)
+        self.assertIn("const optProjAll = document.getElementById('optProjAll');", html)
+        self.assertIn("if (optProjAll) optProjAll.textContent = t.optProjAll;", html)
+        self.assertIn("s.isSyntheticGroup ? t.sessBgGroupTitle(fmtProjName(s.projectName)) : s.title", html)
+
+        html_ids = set(re.findall(r"""id=["']([^"']+)["']""", html))
+        m_apply = re.search(r"function applyStaticI18n\(\)\s*\{(.*?)\n    \}", html, re.S)
+        self.assertIsNotNone(m_apply)
+        called_ids = re.findall(r"""getElementById\(["']([^"']+)["']\)""", m_apply.group(1))
+        self.assertTrue(len(called_ids) > 0)
+        for cid in called_ids:
+            self.assertIn(cid, html_ids)
 
 
 if __name__ == "__main__":
