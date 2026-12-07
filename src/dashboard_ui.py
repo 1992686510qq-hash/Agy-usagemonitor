@@ -167,7 +167,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .seg-tabs {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 3px;
       background: var(--um-surface-2);
       border: 1px solid var(--um-border);
@@ -180,8 +180,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border: 1px solid transparent;
       border-radius: 6px;
       color: var(--um-fg-2);
-      padding: 5px 3px;
-      font-size: 11.5px;
+      padding: 5px 2px;
+      font-size: 11px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
@@ -723,6 +723,205 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       text-align: center;
       font-size: 11.5px;
     }
+
+    /* Sessions & Subagents Tab */
+    .sess-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .sess-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .sess-input {
+      flex: 1 1 130px;
+      min-width: 110px;
+      background: var(--um-surface);
+      color: var(--um-fg);
+      border: 1px solid var(--um-border);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      font-family: var(--um-sans);
+    }
+    .sess-sum-card {
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .sess-sum-lbl {
+      font-size: 10.5px;
+      color: var(--um-muted);
+    }
+    .sess-sum-val {
+      font-family: var(--um-mono);
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--um-fg);
+    }
+    .sess-sum-sub {
+      font-family: var(--um-mono);
+      font-size: 10.5px;
+      color: var(--um-muted);
+      word-break: break-word;
+    }
+    .proj-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .proj-chip-row {
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: var(--um-surface);
+      border: 1px solid var(--um-border);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .proj-chip-row:hover { background: var(--um-surface-hover); }
+    .proj-chip-row.active {
+      border-color: var(--um-local);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--um-local) 40%, transparent);
+    }
+    .proj-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      margin-bottom: 3px;
+    }
+    .proj-track {
+      height: 5px;
+      border-radius: 99px;
+      background: var(--um-surface-2);
+      overflow: hidden;
+    }
+    .proj-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--um-local), var(--um-off));
+    }
+    .sess-tree-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .sess-card {
+      background: var(--um-surface);
+      border: 1px solid var(--um-border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      box-shadow: var(--um-shadow-sm);
+    }
+    .sess-head {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px 8px;
+      align-items: start;
+    }
+    .sess-title-line {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .sess-title {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--um-fg);
+      word-break: break-word;
+    }
+    .sess-id {
+      font-family: var(--um-mono);
+      font-size: 10px;
+      color: var(--um-muted);
+    }
+    .sess-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .sess-cost {
+      text-align: right;
+      font-family: var(--um-mono);
+    }
+    .sess-cost-main {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--um-local);
+    }
+    .sess-cost-sub {
+      font-size: 10px;
+      color: var(--um-muted);
+    }
+    .sess-meta-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+      font-size: 10.5px;
+      color: var(--um-muted);
+      font-family: var(--um-mono);
+    }
+    .btn-xs {
+      padding: 2px 6px;
+      font-size: 10.5px;
+      border-radius: 5px;
+    }
+    .sess-children {
+      margin-top: 7px;
+      padding-left: 10px;
+      border-left: 2px solid var(--um-border);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .sess-child-card {
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--um-surface-2);
+      border: 1px solid var(--um-border);
+    }
+    .sess-detail-box {
+      margin-top: 8px;
+      padding: 8px 9px;
+      border-radius: 8px;
+      background: var(--um-bg);
+      border: 1px solid var(--um-border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sess-det-sec-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--um-fg-2);
+      margin-bottom: 4px;
+    }
+    .sess-health-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px 10px;
+      font-family: var(--um-mono);
+      font-size: 10.5px;
+      color: var(--um-fg-2);
+    }
+    .sess-mini-tbl th, .sess-mini-tbl td {
+      padding: 4px 6px;
+      font-size: 10.5px;
+    }
   </style>
 </head>
 <body>
@@ -744,6 +943,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button class="tab active" data-tab="overview" id="tabOverview">总览</button>
       <button class="tab" data-tab="monitor" id="tabMonitor">趋势与分账</button>
       <button class="tab" data-tab="ledger" id="tabLedger">我的用量</button>
+      <button class="tab" data-tab="sessions" id="tabSessions">会话透视</button>
       <button class="tab" data-tab="settings" id="tabSettings">设置与诊断</button>
     </div>
   </div>
@@ -901,7 +1101,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 4: SETTINGS & DIAGNOSTICS -->
+  <!-- TAB 4: SESSIONS & SUBAGENTS -->
+  <div id="pane-sessions" class="pane">
+    <div class="sess-controls">
+      <div class="sess-row">
+        <div class="seg-mini" id="sessWinGroup">
+          <button data-swin="today" id="btnSwinToday">今日</button>
+          <button data-swin="24h" id="btnSwin24h">24h</button>
+          <button class="active" data-swin="week" id="btnSwinWeek">本周</button>
+          <button data-swin="7d" id="btnSwin7d">7d</button>
+          <button data-swin="all" id="btnSwinAll">全部</button>
+        </div>
+        <select id="sessSortSelect" title="Sort">
+          <option value="tree_quota" id="optSortTree">按总耗额</option>
+          <option value="subagent_quota" id="optSortSub">按子代理耗额</option>
+          <option value="tokens" id="optSortTok">按 Token</option>
+          <option value="recent" id="optSortRec">按最近活跃</option>
+        </select>
+      </div>
+      <div class="sess-row">
+        <select id="sessProjSelect" style="max-width:46%;">
+          <option value="" id="optProjAll">全部项目</option>
+        </select>
+        <input id="sessSearchInput" class="sess-input" type="search" placeholder="搜索标题 / ID / 模型..." />
+        <label class="toggle-chk">
+          <input type="checkbox" id="chkGroupOrphans" checked />
+          <span id="txtGroupOrphans">折叠无父后台代理</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="sec-head" style="margin-top:4px;">
+      <span class="sec-title" id="secSessSummaryTitle">会话与子代理透视总览</span>
+      <span id="sessMetaLine" class="sec-sub">-</span>
+    </div>
+    <div id="sessSummaryGrid" class="grid-2" style="margin-bottom:10px;"></div>
+
+    <div class="sec-head">
+      <span class="sec-title" id="secSessProjTitle">按项目消耗分布 (点击筛选)</span>
+      <span id="sessProjClearHint" class="sec-sub"></span>
+    </div>
+    <div id="sessProjectsCard" class="proj-bars"></div>
+
+    <div class="sec-head">
+      <span class="sec-title" id="secSessTreeTitle">会话与子代理树 (点击展开与详情)</span>
+      <span id="sessCountSub" class="sec-sub">-</span>
+    </div>
+    <div id="sessTreeList" class="sess-tree-list"></div>
+  </div>
+
+  <!-- TAB 5: SETTINGS & DIAGNOSTICS -->
   <div id="pane-settings" class="pane">
     <div class="sec-head">
       <span class="sec-title" id="secControlsTitle">控制与操作</span>
@@ -956,12 +1205,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     let latestData = null;
     let bootUiVersion = '';
     let langPref = localStorage.getItem('um_lang') || 'auto';
+    let sessWindow = 'week';
+    let sessProject = '';
+    let sessQuery = '';
+    let sessSortBy = 'tree_quota';
+    let sessGroupOrphans = true;
+    let sessOverviewData = null;
+    const sessExpanded = new Set();
+    const sessDetailOpen = new Set();
+    const sessDetailCache = {};
+    const sessShowAllChildren = new Set();
+    let sessReqSeq = 0;
 
     const I18N = {
       'zh-CN': {
         tabOverview: '总览',
         tabMonitor: '趋势与分账',
         tabLedger: '我的用量',
+        tabSessions: '会话透视',
         tabSettings: '设置与诊断',
         liveOnline: '实时已连',
         liveOffline: '离线',
@@ -1114,11 +1375,72 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         tagExt: '别人用了',
         tagActive: '你正在用',
         tagJustNow: s => `你刚用完(${s}秒前)`,
+        sessWinToday: '今日',
+        sessWin24h: '24h',
+        sessWinWeek: '本周',
+        sessWin7d: '7d',
+        sessWinAll: '全部',
+        optSortTree: '按总耗额',
+        optSortSub: '按子代理耗额',
+        optSortTok: '按 Token',
+        optSortRec: '按最近活跃',
+        optProjAll: '全部项目',
+        sessSearchPh: '搜索标题 / ID / 模型...',
+        txtGroupOrphans: '折叠无父后台代理',
+        secSessSummaryTitle: '会话与子代理透视总览',
+        secSessProjTitle: '按项目消耗分布 (点击筛选)',
+        secSessTreeTitle: '会话与子代理树 (点击展开与详情)',
+        sessClickClear: '点已选项目可取消筛选',
+        sessCardCount: '活跃会话 / 子代理',
+        sessCardCountSub: (n, r, c) => `共 ${n} 个活跃节点 · 本地已校准 ${c} 个模型`,
+        sessCardSpend: '透视周耗额 (含5h参考)',
+        sessCardUncal: t => `另有待校准 Token ${t} (未计%)`,
+        sessCardAllCal: '当前活跃步骤均已纳入估算',
+        sessCardSubShare: '子代理总占比',
+        sessCardSubSub: (wk, tk) => `子代理周耗 ${wk} · Token ${tk}`,
+        sessCardRec: '与主账本 localEst 对账',
+        sessCardRecDiff: (l, d) => `主账本 ${l} · 差值 ${d}`,
+        sessCardRecNoLedger: '全部历史窗口不做主账本局部截断对账',
+        sessRecNote: '差异通常来自尚未进账的进行中轮次或补录前后台子代理',
+        sessNoData: '当前筛选下没有匹配的会话记录',
+        sessLoading: '正在加载会话透视...',
+        sessLoadFail: m => `加载会话透视失败: ${m}`,
+        sessProjMeta: (s, sub, st, tk) => `${s} 会话 / ${sub} 子代理 · ${st} 步 · ${tk}`,
+        sessBgGroupBadge: '后台代理组',
+        sessSubBadge: n => `${n} 子代理`,
+        sessChainTag: '链',
+        sessSubSharePill: p => `子代理 ${p}%`,
+        sessDetailBtn: '详情',
+        sessDetailHideBtn: '收起',
+        sessUncalMark: '含待校准模型',
+        sessStepsHit: (st, tok, hit) => `${st} 步 · ${tok} · 命中 ${hit}`,
+        sessShowMoreChildren: n => `展开剩余 ${n} 个子代理...`,
+        sessDetHealth: '上下文健康度',
+        sessDetModels: '分模型明细 (含 Plan/Execute 混跑)',
+        sessDetTools: 'Top 调用工具 (按所在推理步均摊)',
+        sessDetSteps: '最烧钱单步 Top 5',
+        sessDetHealthRow: (h, avgP, maxP, comp, err) => `命中 ${h} · 均Ctx ${avgP} · 峰Ctx ${maxP} · 压缩 ${comp} · 报错 ${err}`,
+        sessThModel: '模型',
+        sessThSteps: '步',
+        sessThTok: 'Token',
+        sessThQuota: '周耗额',
+        sessThTool: '工具',
+        sessThCalls: '次(步)',
+        sessThAttrTok: '关联Tok',
+        sessThAttrQuota: '关联耗额',
+        sessThStepNo: '步',
+        sessThStepTime: '时间',
+        sessThStepNode: '节点',
+        sessThStepTools: '工具/状态',
+        sessChkFlag: '压缩',
+        sessErrFlag: '报错',
+        sessOutsideProj: '无绑定项目',
       },
       'en': {
         tabOverview: 'Overview',
         tabMonitor: 'Trends & Split',
         tabLedger: 'My Usage',
+        tabSessions: 'Sessions',
         tabSettings: 'Settings & Diag',
         liveOnline: 'Live',
         liveOffline: 'Offline',
@@ -1271,6 +1593,66 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         tagExt: 'External',
         tagActive: 'Active',
         tagJustNow: s => `Recent (${s}s ago)`,
+        sessWinToday: 'Today',
+        sessWin24h: '24h',
+        sessWinWeek: 'Week',
+        sessWin7d: '7d',
+        sessWinAll: 'All',
+        optSortTree: 'Tree Spend',
+        optSortSub: 'Subagent Spend',
+        optSortTok: 'Tokens',
+        optSortRec: 'Most Recent',
+        optProjAll: 'All Projects',
+        sessSearchPh: 'Search title / ID / model...',
+        txtGroupOrphans: 'Group unparented background agents',
+        secSessSummaryTitle: 'Session & Subagent Telemetry',
+        secSessProjTitle: 'Usage by Project (Click to Filter)',
+        secSessTreeTitle: 'Session & Subagent Trees',
+        sessClickClear: 'Click active project again to clear',
+        sessCardCount: 'Active Roots / Subagents',
+        sessCardCountSub: (n, r, c) => `${n} active nodes · ${c} calibrated models`,
+        sessCardSpend: 'Telemetry Weekly Spend (5h ref)',
+        sessCardUncal: t => `+${t} uncalibrated tokens (excluded from %)`,
+        sessCardAllCal: 'All active steps are calibrated/estimated',
+        sessCardSubShare: 'Subagent Share',
+        sessCardSubSub: (wk, tk) => `Subagents ${wk} · Tokens ${tk}`,
+        sessCardRec: 'Reconcile vs Main Ledger',
+        sessCardRecDiff: (l, d) => `Ledger ${l} · Diff ${d}`,
+        sessCardRecNoLedger: 'Full-history view skips windowed ledger diff',
+        sessRecNote: 'Diff typically reflects in-flight turns or pre-hook background runs',
+        sessNoData: 'No matching sessions in this filter',
+        sessLoading: 'Loading session telemetry...',
+        sessLoadFail: m => `Failed to load sessions: ${m}`,
+        sessProjMeta: (s, sub, st, tk) => `${s} roots / ${sub} sub · ${st} steps · ${tk}`,
+        sessBgGroupBadge: 'BG Group',
+        sessSubBadge: n => `${n} sub`,
+        sessChainTag: 'chain',
+        sessSubSharePill: p => `Sub ${p}%`,
+        sessDetailBtn: 'Detail',
+        sessDetailHideBtn: 'Hide',
+        sessUncalMark: 'has uncalibrated',
+        sessStepsHit: (st, tok, hit) => `${st} steps · ${tok} · Hit ${hit}`,
+        sessShowMoreChildren: n => `Show ${n} more subagents...`,
+        sessDetHealth: 'Context Health',
+        sessDetModels: 'Per-Model Breakdown',
+        sessDetTools: 'Top Tools (step-split attribution)',
+        sessDetSteps: 'Top 5 Costliest Steps',
+        sessDetHealthRow: (h, avgP, maxP, comp, err) => `Hit ${h} · AvgCtx ${avgP} · MaxCtx ${maxP} · Comp ${comp} · Err ${err}`,
+        sessThModel: 'Model',
+        sessThSteps: 'Steps',
+        sessThTok: 'Tokens',
+        sessThQuota: 'Weekly',
+        sessThTool: 'Tool',
+        sessThCalls: 'Calls',
+        sessThAttrTok: 'Attr Tok',
+        sessThAttrQuota: 'Attr %',
+        sessThStepNo: 'Step',
+        sessThStepTime: 'Time',
+        sessThStepNode: 'Node',
+        sessThStepTools: 'Tools / Flags',
+        sessChkFlag: 'CHK',
+        sessErrFlag: 'ERR',
+        sessOutsideProj: 'Unbound Project',
       },
     };
 
@@ -1288,6 +1670,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('tabOverview').textContent = t.tabOverview;
       document.getElementById('tabMonitor').textContent = t.tabMonitor;
       document.getElementById('tabLedger').textContent = t.tabLedger;
+      document.getElementById('tabSessions').textContent = t.tabSessions;
       document.getElementById('tabSettings').textContent = t.tabSettings;
       document.getElementById('refreshBtn').title = t.refreshTip;
       document.getElementById('langToggleBtn').textContent = effLang() === 'zh-CN' ? 'EN' : '中文';
@@ -1357,6 +1740,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('optPresetUltra20x').textContent = t.presetUltra20x;
       document.getElementById('presetNote').textContent = t.presetNote;
       document.getElementById('secDiagTitle').textContent = t.secDiag;
+
+      document.getElementById('btnSwinToday').textContent = t.sessWinToday;
+      document.getElementById('btnSwin24h').textContent = t.sessWin24h;
+      document.getElementById('btnSwinWeek').textContent = t.sessWinWeek;
+      document.getElementById('btnSwin7d').textContent = t.sessWin7d;
+      document.getElementById('btnSwinAll').textContent = t.sessWinAll;
+      document.getElementById('optSortTree').textContent = t.optSortTree;
+      document.getElementById('optSortSub').textContent = t.optSortSub;
+      document.getElementById('optSortTok').textContent = t.optSortTok;
+      document.getElementById('optSortRec').textContent = t.optSortRec;
+      document.getElementById('optProjAll').textContent = t.optProjAll;
+      document.getElementById('sessSearchInput').placeholder = t.sessSearchPh;
+      document.getElementById('txtGroupOrphans').textContent = t.txtGroupOrphans;
+      document.getElementById('secSessSummaryTitle').textContent = t.secSessSummaryTitle;
+      document.getElementById('secSessProjTitle').textContent = t.secSessProjTitle;
+      document.getElementById('secSessTreeTitle').textContent = t.secSessTreeTitle;
+      document.getElementById('sessProjClearHint').textContent = sessProject ? t.sessClickClear : '';
     }
 
     const _themeCanvas = document.createElement('canvas');
@@ -2371,6 +2771,375 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       renderMonitor(latestData);
       renderLedger(latestData);
       renderSettingsDiag(latestData);
+      if (sessOverviewData) renderSessionsPane(sessOverviewData);
+    }
+
+    async function postSessionApi(path, fallbackAction, body = {}) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (uiToken) headers['x-sidecar-token'] = uiToken;
+      const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+      if (res.status === 404) {
+        return postApi('/api/action', { action: fallbackAction, ...body });
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    function fmtProjName(raw) {
+      const t = T();
+      if (!raw || raw === 'outside-of-project') return t.sessOutsideProj;
+      return raw;
+    }
+
+    function renderSessionDetailHtml(det) {
+      const t = T();
+      if (!det || !det.ok) {
+        return `<div class="sess-detail-box"><span class="sess-sum-sub">${esc((det && det.error) || 'unavailable')}</span></div>`;
+      }
+      const h = det.contextHealth || {};
+      const hitStr = h.cacheHitPct !== null && h.cacheHitPct !== undefined ? `${Number(h.cacheHitPct).toFixed(1)}%` : '-';
+      const healthHtml = `
+        <div>
+          <div class="sess-det-sec-title">${esc(t.sessDetHealth)}</div>
+          <div class="sess-health-grid">
+            <span>${esc(t.sessDetHealthRow(hitStr, fmtTok(h.avgPromptTok || 0), fmtTok(h.maxPromptTok || 0), h.compactions || 0, h.errorSteps || 0))}</span>
+          </div>
+        </div>
+      `;
+
+      const models = det.models || [];
+      const modelsHtml = models.length ? `
+        <div>
+          <div class="sess-det-sec-title">${esc(t.sessDetModels)}</div>
+          <div class="table-wrap">
+            <table class="sess-mini-tbl">
+              <thead>
+                <tr>
+                  <th>${esc(t.sessThModel)}</th>
+                  <th class="num">${esc(t.sessThSteps)}</th>
+                  <th class="num">${esc(t.sessThTok)}</th>
+                  <th class="num">${esc(t.sessThQuota)}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${models.map(m => {
+                  const qTxt = m.rateQuality === 'uncalibrated' ? t.pendingCal : fmtSpend(m.weeklyPct, 4);
+                  const star = (m.rateQuality === 'sibling' || m.rateQuality === 'preset') ? '*' : '';
+                  return `<tr>
+                    <td>${esc(m.model)}</td>
+                    <td class="num">${m.steps}</td>
+                    <td class="num">${esc(fmtTok(m.totTok))}</td>
+                    <td class="num">${esc(qTxt + star)}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : '';
+
+      const tools = (det.tools || []).slice(0, 8);
+      const toolsHtml = tools.length ? `
+        <div>
+          <div class="sess-det-sec-title">${esc(t.sessDetTools)}</div>
+          <div class="table-wrap">
+            <table class="sess-mini-tbl">
+              <thead>
+                <tr>
+                  <th>${esc(t.sessThTool)}</th>
+                  <th class="num">${esc(t.sessThCalls)}</th>
+                  <th class="num">${esc(t.sessThAttrTok)}</th>
+                  <th class="num">${esc(t.sessThAttrQuota)}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tools.map(tl => `<tr>
+                  <td>${esc(tl.tool)}</td>
+                  <td class="num">${tl.calls}(${tl.steps})</td>
+                  <td class="num">${esc(fmtTok(tl.attrTok))}</td>
+                  <td class="num">${esc(fmtSpend(tl.attrWeeklyPct, 4))}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : '';
+
+      const steps = (det.expensiveSteps || []).slice(0, 5);
+      const stepsHtml = steps.length ? `
+        <div>
+          <div class="sess-det-sec-title">${esc(t.sessDetSteps)}</div>
+          <div class="table-wrap">
+            <table class="sess-mini-tbl">
+              <thead>
+                <tr>
+                  <th class="num">${esc(t.sessThStepNo)}</th>
+                  <th>${esc(t.sessThStepTime)}</th>
+                  <th>${esc(t.sessThModel)}</th>
+                  <th class="num">${esc(t.sessThTok)}</th>
+                  <th class="num">${esc(t.sessThQuota)}</th>
+                  <th>${esc(t.sessThStepTools)}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${steps.map(sr => {
+                  const flags = [];
+                  if (sr.isCheckpoint) flags.push(`[${t.sessChkFlag}]`);
+                  if (sr.isError) flags.push(`[${t.sessErrFlag}]`);
+                  const tlTxt = [...(sr.tools || []), ...flags].join(', ') || '-';
+                  const qTxt = sr.rateQuality === 'uncalibrated' ? t.pendingCal : fmtSpend(sr.weeklyPct, 4);
+                  return `<tr>
+                    <td class="num">#${sr.step}</td>
+                    <td>${esc(sr.iso)}</td>
+                    <td>${esc(sr.model.replace(/^gemini-4-/, ''))}</td>
+                    <td class="num">${esc(`${fmtTok(sr.inTok)}/${fmtTok(sr.crTok)}/${fmtTok(sr.outTok)}`)}</td>
+                    <td class="num">${esc(qTxt)}</td>
+                    <td>${esc(tlTxt)}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : '';
+
+      return `<div class="sess-detail-box">${healthHtml}${modelsHtml}${toolsHtml}${stepsHtml}</div>`;
+    }
+
+    function renderSessionChildrenHtml(children, depth, parentTreeWk) {
+      const t = T();
+      if (!children || !children.length) return '';
+      const parentId = children[0].parentId || '';
+      const showAll = sessShowAllChildren.has(parentId);
+      const cap = showAll ? children.length : 15;
+      const visible = children.slice(0, cap);
+
+      let html = `<div class="sess-children">`;
+      for (const ch of visible) {
+        const tm = ch.tree || {};
+        const hitStr = tm.cacheHitPct !== null && tm.cacheHitPct !== undefined ? `${Number(tm.cacheHitPct).toFixed(1)}%` : '-';
+        const shareOfParent = parentTreeWk > 1e-9 ? `${(100 * (tm.weeklyPct || 0) / parentTreeWk).toFixed(1)}%` : '';
+        const rolePill = ch.agentName ? `<span class="pill off">${esc(ch.agentName)}</span>` : '';
+        const chainPill = ch.linkSource === 'transcript' ? `<span class="pill local">${esc(t.sessChainTag)}</span>` : '';
+        const qSpend = tm.weeklyPct > 1e-6 ? fmtSpend(tm.weeklyPct, 4) : (tm.uncalibratedTok > 0 ? t.pendingCal : fmtSpend(0, 4));
+        const hasGrandChildren = (ch.children || []).length > 0;
+        const isExp = sessExpanded.has(ch.id);
+        const isDetOpen = sessDetailOpen.has(ch.id);
+        const detHtml = isDetOpen
+          ? (sessDetailCache[ch.id] ? renderSessionDetailHtml(sessDetailCache[ch.id]) : `<div class="sess-detail-box"><span class="sess-sum-sub">${esc(t.sessLoading)}</span></div>`)
+          : '';
+
+        html += `
+          <div class="sess-child-card">
+            <div class="sess-head">
+              <div class="sess-title-line">
+                ${hasGrandChildren ? `<button class="btn btn-xs" data-toggle-expand="${esc(ch.id)}">${isExp ? '▾' : '▸'} ${(ch.children || []).length}</button>` : ''}
+                ${rolePill}
+                ${chainPill}
+                <span class="sess-title">${esc(ch.title)}</span>
+                <span class="sess-id">[${esc(ch.shortId)}]</span>
+              </div>
+              <div class="sess-right">
+                <div class="sess-cost">
+                  <div class="sess-cost-main">${esc(qSpend)}${shareOfParent ? ` <span class="sess-cost-sub">(${esc(shareOfParent)})</span>` : ''}</div>
+                  <div class="sess-cost-sub">5h ${esc(fmtSpend(tm.fiveHPct || 0, 3))}</div>
+                </div>
+                <button class="btn btn-xs" data-toggle-detail="${esc(ch.id)}">${esc(isDetOpen ? t.sessDetailHideBtn : t.sessDetailBtn)}</button>
+              </div>
+            </div>
+            <div class="sess-meta-line">
+              <span>${esc(ch.mainModel || '-')} · ${esc(t.sessStepsHit(tm.steps || 0, fmtTok(tm.totTok || 0), hitStr))}</span>
+              <span>${esc(ch.winLastIso || '-')}</span>
+            </div>
+            ${detHtml}
+            ${(hasGrandChildren && isExp) ? renderSessionChildrenHtml(ch.children, depth + 1, tm.weeklyPct || 0) : ''}
+          </div>
+        `;
+      }
+      if (children.length > cap) {
+        html += `<button class="btn btn-xs" data-show-all-children="${esc(parentId)}">${esc(t.sessShowMoreChildren(children.length - cap))}</button>`;
+      }
+      html += `</div>`;
+      return html;
+    }
+
+    function renderSessionsPane(d) {
+      const t = T();
+      if (!d || !d.ok) return;
+
+      document.getElementById('sessMetaLine').textContent = `${t.updatedAt((d.generatedAt || '').slice(11, 19))} · ${d.windowSinceIso || '-'}`;
+      const sum = d.summary || {};
+      const cal = d.calibration || {};
+      const rec = d.reconciliation || {};
+
+      const spendSub = (sum.uncalibratedTok || 0) > 0
+        ? t.sessCardUncal(fmtTok(sum.uncalibratedTok))
+        : t.sessCardAllCal;
+
+      let recMain = '-';
+      let recSub = t.sessCardRecNoLedger;
+      if (rec.ledgerLocalEstGw !== null && rec.ledgerLocalEstGw !== undefined) {
+        const diffVal = Number(rec.diffGw || 0);
+        const diffStr = `${diffVal >= 0 ? '+' : '-'}${Math.abs(diffVal).toFixed(4)}%`;
+        recMain = diffStr;
+        recSub = `${t.sessCardRecDiff(fmtSpend(rec.ledgerLocalEstGw, 4), diffStr)} · ${t.sessRecNote}`;
+      }
+
+      document.getElementById('sessSummaryGrid').innerHTML = `
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardCount)}</div>
+          <div class="sess-sum-val">${sum.rootSessions || 0} / ${sum.subagentNodes || 0}</div>
+          <div class="sess-sum-sub">${esc(t.sessCardCountSub(sum.activeNodesTotal || 0, sum.rootSessions || 0, cal.calibratedModelCount || 0))}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardSpend)}</div>
+          <div class="sess-sum-val">${esc(fmtSpend(sum.weeklyPct || 0, 4))} <span class="sess-sum-sub">(5h ${esc(fmtSpend(sum.fiveHPct || 0, 2))})</span></div>
+          <div class="sess-sum-sub">${esc(spendSub)}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardSubShare)}</div>
+          <div class="sess-sum-val">${Number(sum.subagentSharePct || 0).toFixed(1)}%</div>
+          <div class="sess-sum-sub">${esc(t.sessCardSubSub(fmtSpend(sum.subagentWeeklyPct || 0, 4), fmtTok(sum.subagentTok || 0)))}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardRec)}</div>
+          <div class="sess-sum-val">${esc(recMain)}</div>
+          <div class="sess-sum-sub">${esc(recSub)}</div>
+        </div>
+      `;
+
+      // Populate project dropdown dynamically while preserving active selection
+      const projects = Array.isArray(d.projects) ? d.projects : [];
+      const projSel = document.getElementById('sessProjSelect');
+      if (projSel) {
+        const curVal = sessProject;
+        projSel.innerHTML = `<option value="">${esc(t.optProjAll)} (${projects.length})</option>` + projects.map(p => (
+          `<option value="${esc(p.project)}">${esc(fmtProjName(p.project))} (${p.weeklyPct > 1e-5 ? fmtSpend(p.weeklyPct, 3) : fmtTok(p.totTok)})</option>`
+        )).join('');
+        projSel.value = projects.some(p => p.project === curVal) ? curVal : '';
+      }
+      document.getElementById('sessProjClearHint').textContent = sessProject ? t.sessClickClear : '';
+
+      const projHost = document.getElementById('sessProjectsCard');
+      projHost.innerHTML = projects.length ? projects.slice(0, 8).map(p => {
+        const isAct = sessProject === p.project;
+        const pct = Math.max(0, Math.min(100, Number(p.sharePct || 0)));
+        const rightTxt = p.weeklyPct > 1e-5
+          ? `${fmtSpend(p.weeklyPct, 4)} (${pct.toFixed(1)}%)`
+          : `${fmtTok(p.totTok)} (${pct.toFixed(1)}%)`;
+        return `
+          <div class="proj-chip-row${isAct ? ' active' : ''}" data-proj-filter="${esc(p.project)}">
+            <div class="proj-top">
+              <span style="font-weight:600">${esc(fmtProjName(p.project))}</span>
+              <span style="font-family:var(--um-mono);font-weight:700">${esc(rightTxt)}</span>
+            </div>
+            <div class="proj-track"><div class="proj-fill" style="width:${(pct > 0 ? Math.max(1.5, pct) : 0).toFixed(1)}%"></div></div>
+            <div class="sess-meta-line" style="margin-top:3px;">
+              <span>${esc(t.sessProjMeta(p.sessions, p.subagents, p.steps, fmtTok(p.totTok)))}</span>
+            </div>
+          </div>
+        `;
+      }).join('') : `<div class="card empty">${esc(t.sessNoData)}</div>`;
+
+      const sessions = Array.isArray(d.sessions) ? d.sessions : [];
+      document.getElementById('sessCountSub').textContent = `${sessions.length} / ${sum.matchedTrees || sessions.length}`;
+
+      const treeHost = document.getElementById('sessTreeList');
+      treeHost.innerHTML = sessions.length ? sessions.map(s => {
+        const tm = s.tree || {};
+        const hitStr = tm.cacheHitPct !== null && tm.cacheHitPct !== undefined ? `${Number(tm.cacheHitPct).toFixed(1)}%` : '-';
+        const chCount = (s.children || []).length;
+        const isExp = sessExpanded.has(s.id);
+        const isDetOpen = sessDetailOpen.has(s.id);
+        const detHtml = isDetOpen
+          ? (sessDetailCache[s.id] ? renderSessionDetailHtml(sessDetailCache[s.id]) : `<div class="sess-detail-box"><span class="sess-sum-sub">${esc(t.sessLoading)}</span></div>`)
+          : '';
+        const qSpend = tm.weeklyPct > 1e-6 ? fmtSpend(tm.weeklyPct, 4) : (tm.uncalibratedTok > 0 ? t.pendingCal : fmtSpend(0, 4));
+        const uncalBadge = (tm.uncalibratedTok || 0) > 0
+          ? `<span class="pill warn">${esc(t.sessUncalMark)}</span>`
+          : '';
+        const subShareBadge = (tm.subagentSharePct || 0) > 0.1
+          ? `<span class="pill off">${esc(t.sessSubSharePill(Number(tm.subagentSharePct).toFixed(1)))}</span>`
+          : '';
+
+        return `
+          <div class="sess-card">
+            <div class="sess-head">
+              <div class="sess-title-line">
+                ${chCount > 0 ? `<button class="btn btn-xs" data-toggle-expand="${esc(s.id)}">${isExp ? '▾' : '▸'} ${esc(t.sessSubBadge(tm.activeDescendantCount || chCount))}</button>` : ''}
+                ${s.isSyntheticGroup ? `<span class="pill off">${esc(t.sessBgGroupBadge)}</span>` : ''}
+                <span class="pill local">${esc(fmtProjName(s.projectName))}</span>
+                <span class="sess-title">${esc(s.title)}</span>
+                <span class="sess-id">[${esc(s.shortId)}]</span>
+                ${subShareBadge}
+                ${uncalBadge}
+              </div>
+              <div class="sess-right">
+                <div class="sess-cost">
+                  <div class="sess-cost-main">${esc(qSpend)}</div>
+                  <div class="sess-cost-sub">5h ${esc(fmtSpend(tm.fiveHPct || 0, 2))}</div>
+                </div>
+                <button class="btn btn-xs" data-toggle-detail="${esc(s.id)}">${esc(isDetOpen ? t.sessDetailHideBtn : t.sessDetailBtn)}</button>
+              </div>
+            </div>
+            <div class="sess-meta-line">
+              <span>${esc(s.mainModel || '-')} · ${esc(t.sessStepsHit(tm.steps || 0, fmtTok(tm.totTok || 0), hitStr))}</span>
+              <span>${esc(s.winLastIso || '-')}</span>
+            </div>
+            ${detHtml}
+            ${(chCount > 0 && isExp) ? renderSessionChildrenHtml(s.children, 1, tm.weeklyPct || 0) : ''}
+          </div>
+        `;
+      }).join('') : `<div class="card empty">${esc(t.sessNoData)}</div>`;
+    }
+
+    async function loadSessionsData(clearDetailCache = false) {
+      const t = T();
+      const seq = ++sessReqSeq;
+      if (clearDetailCache) {
+        Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+      }
+      const metaEl = document.getElementById('sessMetaLine');
+      if (metaEl && !sessOverviewData) metaEl.textContent = t.sessLoading;
+      try {
+        const data = await postSessionApi('/api/sessions', 'sessions_overview', {
+          window: sessWindow,
+          project: sessProject,
+          query: sessQuery,
+          sortBy: sessSortBy,
+          limit: 50,
+          groupOrphans: sessGroupOrphans,
+        });
+        if (seq !== sessReqSeq) return;
+        sessOverviewData = data;
+        renderSessionsPane(data);
+        // Refresh any currently expanded details after full reload
+        for (const openId of Array.from(sessDetailOpen)) {
+          if (!sessDetailCache[openId]) {
+            loadSessionDetail(openId);
+          }
+        }
+      } catch (err) {
+        if (seq !== sessReqSeq) return;
+        if (metaEl) metaEl.textContent = t.sessLoadFail(err.message);
+      }
+    }
+
+    async function loadSessionDetail(convId) {
+      try {
+        const det = await postSessionApi('/api/session_detail', 'session_detail', {
+          id: convId,
+          window: sessWindow,
+          topSteps: 5,
+          topTools: 10,
+          groupOrphans: sessGroupOrphans,
+        });
+        sessDetailCache[convId] = det;
+        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+      } catch (err) {
+        sessDetailCache[convId] = { ok: false, error: err.message };
+        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+      }
     }
 
     async function refreshAll() {
@@ -2451,7 +3220,75 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         activeTab = el.dataset.tab;
         document.getElementById('pane-' + activeTab).classList.add('active');
         if (activeTab === 'monitor' && latestData) renderMonitor(latestData);
+        if (activeTab === 'sessions') loadSessionsData(false);
       });
+    });
+
+    document.querySelectorAll('#sessWinGroup button').forEach(el => {
+      el.addEventListener('click', () => {
+        document.querySelectorAll('#sessWinGroup button').forEach(b => b.classList.remove('active'));
+        el.classList.add('active');
+        sessWindow = el.dataset.swin;
+        loadSessionsData(true);
+      });
+    });
+
+    document.getElementById('sessSortSelect').addEventListener('change', e => {
+      sessSortBy = e.target.value || 'tree_quota';
+      loadSessionsData(false);
+    });
+
+    document.getElementById('sessProjSelect').addEventListener('change', e => {
+      sessProject = e.target.value || '';
+      loadSessionsData(false);
+    });
+
+    let _sessSearchTimer = null;
+    document.getElementById('sessSearchInput').addEventListener('input', e => {
+      sessQuery = String(e.target.value || '');
+      if (_sessSearchTimer) clearTimeout(_sessSearchTimer);
+      _sessSearchTimer = setTimeout(() => loadSessionsData(false), 250);
+    });
+
+    document.getElementById('chkGroupOrphans').addEventListener('change', e => {
+      sessGroupOrphans = Boolean(e.target.checked);
+      loadSessionsData(true);
+    });
+
+    document.getElementById('sessProjectsCard').addEventListener('click', e => {
+      const card = e.target.closest('[data-proj-filter]');
+      if (!card) return;
+      const pName = card.dataset.projFilter || '';
+      sessProject = (sessProject === pName) ? '' : pName;
+      loadSessionsData(false);
+    });
+
+    document.getElementById('sessTreeList').addEventListener('click', e => {
+      const expBtn = e.target.closest('[data-toggle-expand]');
+      if (expBtn) {
+        const cid = expBtn.dataset.toggleExpand;
+        if (sessExpanded.has(cid)) sessExpanded.delete(cid);
+        else sessExpanded.add(cid);
+        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        return;
+      }
+      const detBtn = e.target.closest('[data-toggle-detail]');
+      if (detBtn) {
+        const cid = detBtn.dataset.toggleDetail;
+        if (sessDetailOpen.has(cid)) {
+          sessDetailOpen.delete(cid);
+        } else {
+          sessDetailOpen.add(cid);
+          if (!sessDetailCache[cid]) loadSessionDetail(cid);
+        }
+        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        return;
+      }
+      const moreBtn = e.target.closest('[data-show-all-children]');
+      if (moreBtn) {
+        sessShowAllChildren.add(moreBtn.dataset.showAllChildren);
+        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+      }
     });
 
     document.querySelectorAll('#overviewBurstGroup button').forEach(el => {
@@ -2528,7 +3365,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       renderAllFromLatest();
     });
 
-    document.getElementById('refreshBtn').addEventListener('click', refreshAll);
+    document.getElementById('refreshBtn').addEventListener('click', () => {
+      refreshAll();
+      if (activeTab === 'sessions') loadSessionsData(true);
+    });
     document.getElementById('btnToggleHook').addEventListener('click', () => triggerAction('toggle_hook'));
     document.getElementById('btnBackfill').addEventListener('click', () => triggerAction('backfill'));
     document.getElementById('btnCopySummary').addEventListener('click', () => exportSummary(false));

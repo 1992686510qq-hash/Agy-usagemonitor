@@ -3339,70 +3339,206 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg, live_info=None):
         print("* 对账修正：" + "；".join(notes) + "。")
 
 
-def repair_ledger_mojibake(ledger_path=LEDGER_PATH):
-    """
-    Losslessly repair UTF-8-as-GBK mojibake in `workspace` / `workspacePath` fields
-    inside `ledger.jsonl`, creating a timestamped backup before atomic rewrite.
-    """
-    if not ledger_path or not os.path.isfile(ledger_path):
-        return {"updatedRows": 0, "backupPath": None, "changes": {}}
-
-    changes = {}
-    new_lines = []
-    updated_rows = 0
-
-    with file_lock(ledger_path + ".lock", timeout_sec=10.0):
-        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
-            raw_lines = f.readlines()
-
-        for raw in raw_lines:
-            stripped = raw.rstrip("\r\n")
-            if not stripped.strip():
-                new_lines.append(stripped)
-                continue
-            try:
-                obj = json.loads(stripped)
-            except Exception:
-                new_lines.append(stripped)
-                continue
-            if not isinstance(obj, dict):
-                new_lines.append(stripped)
-                continue
-
-            row_changed = False
-            for field in ("workspace", "workspacePath"):
-                val = obj.get(field)
-                if isinstance(val, str) and val and val != "-":
-                    fixed = repair_mojibake_text(val)
-                    if fixed != val:
-                        obj[field] = fixed
-                        changes[(val, fixed)] = changes.get((val, fixed), 0) + 1
-                        row_changed = True
-            if row_changed:
-                updated_rows += 1
-                new_lines.append(json.dumps(obj, ensure_ascii=False))
-            else:
-                new_lines.append(stripped)
-
-        if updated_rows == 0:
-            return {"updatedRows": 0, "backupPath": None, "changes": {}}
-
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = f"{ledger_path}.bak.{stamp}"
-        seq = 1
-        while os.path.exists(backup_path):
-            backup_path = f"{ledger_path}.bak.{stamp}.{seq}"
-            seq += 1
-        shutil.copy2(ledger_path, backup_path)
-        atomic_write_text(ledger_path, "\n".join(new_lines) + "\n")
-
     return {"updatedRows": updated_rows, "backupPath": backup_path, "changes": changes}
+
+
+def _clip_cols(text, max_cols):
+    """Clip a string so its East-Asian display width does not exceed `max_cols`."""
+    s = str(text or "")
+    if disp_width(s) <= max_cols:
+        return s
+    acc = []
+    cur_w = 0
+    for ch in s:
+        w = 2 if disp_width(ch) >= 2 else 1
+        if cur_w + w > max_cols - 3:
+            break
+        acc.append(ch)
+        cur_w += w
+    return "".join(acc) + "..."
+
+
+def print_sessions_report(
+    window="week",
+    days=None,
+    project="",
+    top_n=20,
+    group_orphans=True,
+):
+    import session_telemetry
+
+    data = session_telemetry.build_sessions_overview(
+        window=window,
+        days=days,
+        project=project,
+        limit=top_n,
+        group_orphans=group_orphans,
+    )
+    sum_d = data["summary"]
+    cal = data["calibration"]
+    rec = data["reconciliation"]
+
+    safe_print(
+        f"=== Antigravity 会话与子 Agent 精细透视 (窗口: {data['window']} | 起点: {data['windowSinceIso']}) ==="
+    )
+    uncal_note = (
+        f" | 待校准Token: {fmt_tok(sum_d['uncalibratedTok'])}"
+        if sum_d["uncalibratedTok"] > 0
+        else ""
+    )
+    safe_print(
+        f"活跃主会话: {sum_d['rootSessions']} | 子代理节点: {sum_d['subagentNodes']} | "
+        f"总耗周池: -{sum_d['weeklyPct']:.4f}% (5h参考 -{sum_d['fiveHPct']:.2f}%) | "
+        f"子代理占比: {sum_d['subagentSharePct']:.1f}% (-{sum_d['subagentWeeklyPct']:.4f}%){uncal_note}"
+    )
+    if rec.get("ledgerLocalEstGw") is not None:
+        diff_val = float(rec.get("diffGw") or 0.0)
+        sign = "+" if diff_val >= 0 else "-"
+        safe_print(
+            f"对账参考: 会话透视 Gemini -{rec['sessionsGemWeeklyPct']:.4f}% vs 主账本 localEst -{rec['ledgerLocalEstGw']:.4f}% "
+            f"(差 {sign}{abs(diff_val):.4f}%, calibrated模型数={cal['calibratedModelCount']})"
+        )
+
+    projs = data.get("projects") or []
+    if projs:
+        safe_print("\n[按项目消耗分布]")
+        p_hdr = f"{pad_r('项目', 18)} | {pad_l('会话/子', 9)} | {pad_l('步数', 6)} | {pad_l('总Token', 9)} | {pad_l('周耗额', 10)} | {pad_l('占比', 6)}"
+        safe_print(p_hdr)
+        safe_print("-" * disp_width(p_hdr))
+        for p in projs[:12]:
+            pname = "未绑定项目" if p["project"] == "outside-of-project" else p["project"]
+            wk_s = f"-{p['weeklyPct']:.4f}%" if p["weeklyPct"] > 1e-6 else "-"
+            sess_sub_s = f"{p['sessions']}/{p['subagents']}"
+            share_s = f"{p['sharePct']:.1f}%"
+            safe_print(
+                f"{pad_r(_clip_cols(pname, 18), 18)} | {pad_l(sess_sub_s, 9)} | "
+                f"{pad_l(p['steps'], 6)} | {pad_l(fmt_tok(p['totTok']), 9)} | "
+                f"{pad_l(wk_s, 10)} | {pad_l(share_s, 6)}"
+            )
+
+    sessions = data.get("sessions") or []
+    safe_print(f"\n[会话树排行 (展示 {len(sessions)} / {sum_d['matchedTrees']} 棵树)]")
+    if not sessions:
+        safe_print("当前筛选条件下暂无匹配的会话。")
+        return
+
+    s_hdr = (
+        f"{pad_r('ID', 8)} | {pad_r('项目', 12)} | {pad_r('会话标题', 26)} | "
+        f"{pad_l('子代理', 6)} | {pad_l('步数', 5)} | {pad_l('Token', 8)} | "
+        f"{pad_l('树周耗', 9)} | {pad_l('子占比', 6)} | {'主模型'}"
+    )
+    safe_print(s_hdr)
+    safe_print("-" * disp_width(s_hdr))
+    for s in sessions:
+        tm = s["tree"]
+        pname = "未绑定" if s["projectName"] == "outside-of-project" else s["projectName"]
+        wk_s = f"-{tm['weeklyPct']:.4f}%" if tm["weeklyPct"] > 1e-6 else ("待校准" if tm.get("uncalibratedTok") else "0.0000%")
+        sub_c = tm.get("activeDescendantCount", tm.get("descendantCount", 0))
+        sub_pct_s = f"{tm['subagentSharePct']:.1f}%" if sub_c > 0 else "-"
+        safe_print(
+            f"{pad_r(s['shortId'], 8)} | {pad_r(_clip_cols(pname, 12), 12)} | "
+            f"{pad_r(_clip_cols(s['title'], 26), 26)} | {pad_l(sub_c, 6)} | "
+            f"{pad_l(tm['steps'], 5)} | {pad_l(fmt_tok(tm['totTok']), 8)} | "
+            f"{pad_l(wk_s, 9)} | {pad_l(sub_pct_s, 6)} | {short_model(s['mainModel'])}"
+        )
+
+
+def print_session_detail_report(target, window="all", days=None, group_orphans=True):
+    import session_telemetry
+
+    det = session_telemetry.build_session_detail(
+        conv_id=target,
+        window=window,
+        days=days,
+        top_steps=8,
+        top_tools=10,
+        group_orphans=group_orphans,
+    )
+    if not det.get("ok"):
+        safe_print(f"未找到匹配会话: {target}")
+        return
+
+    meta = det["meta"]
+    s = det["self"]
+    t = det["tree"]
+    ch = det["contextHealth"]
+    pname = "未绑定项目" if meta["projectName"] == "outside-of-project" else meta["projectName"]
+    safe_print(f"=== 会话精细剖析: {meta['title']} [{meta['shortId']}] ===")
+    safe_print(
+        f"项目: {pname} | 窗口: {det['window']} ({det['windowSinceIso']}) | "
+        f"链接来源: {meta['linkSource']} | 最近活跃: {meta['lastIso']}"
+    )
+    safe_print(
+        f"整树汇总: 周耗 -{t['weeklyPct']:.5f}% (5h参考 -{t['fiveHPct']:.3f}%) | "
+        f"{t['steps']} 步 | {fmt_tok(t['totTok'])} Token | "
+        f"自身 -{s['weeklyPct']:.5f}% + {t['activeDescendantCount']} 个子代理 -{t['subagentWeeklyPct']:.5f}% ({t['subagentSharePct']:.1f}%)"
+    )
+    hit_s = f"{ch['cacheHitPct']:.1f}%" if ch.get("cacheHitPct") is not None else "-"
+    safe_print(
+        f"上下文健康: 缓存命中 {hit_s} | 均Ctx {fmt_tok(ch['avgPromptTok'])} | 峰Ctx {fmt_tok(ch['maxPromptTok'])} | "
+        f"压缩(CHECKPOINT) {ch['compactions']} 次 | 错误步 {ch['errorSteps']} 步"
+    )
+
+    models = det.get("models") or []
+    if models:
+        safe_print("\n[分模型拆解]")
+        for m in models:
+            m_hit = f"{m['cacheHitPct']:.1f}%" if m.get("cacheHitPct") is not None else "-"
+            q_s = f"-{m['weeklyPct']:.5f}%" if m["rateQuality"] != "uncalibrated" else "待校准"
+            safe_print(
+                f"  - {pad_r(m['model'], 30)} | {pad_l(m['steps'], 4)}步 | "
+                f"{pad_l(fmt_tok(m['totTok']), 8)} (In {fmt_tok(m['inTok'])}/C {fmt_tok(m['crTok'])}/Out {fmt_tok(m['outTok'])}) | "
+                f"命中 {pad_l(m_hit, 6)} | {q_s} ({m['rateQuality']})"
+            )
+
+    tools = det.get("tools") or []
+    if tools:
+        safe_print("\n[Top 调用工具 (按所在推理步均摊)]")
+        for tl in tools:
+            safe_print(
+                f"  - {pad_r(_clip_cols(tl['tool'], 28), 28)} | {pad_l(tl['calls'], 4)}次({tl['steps']}步) | "
+                f"关联 {pad_l(fmt_tok(tl['attrTok']), 8)} | -{tl['attrWeeklyPct']:.5f}%"
+            )
+
+    steps = det.get("expensiveSteps") or []
+    if steps:
+        safe_print("\n[最烧钱单步 Top 8]")
+        for sr in steps:
+            flags = []
+            if sr.get("isCheckpoint"):
+                flags.append("CHECKPOINT")
+            if sr.get("isError"):
+                flags.append("ERROR")
+            t_list = list(sr.get("tools") or []) + flags
+            t_desc = ", ".join(t_list) if t_list else "-"
+            q_s = f"-{sr['weeklyPct']:.5f}%" if sr["rateQuality"] != "uncalibrated" else "待校准"
+            safe_print(
+                f"  - #{sr['step']:<4} ({sr['nodeLabel']}, {sr['iso']}) | {short_model(sr['model'])} | "
+                f"In {fmt_tok(sr['inTok'])}/C {fmt_tok(sr['crTok'])}/Out {fmt_tok(sr['outTok'])} | "
+                f"{q_s} | [{t_desc}]"
+            )
+
+    children = det.get("children") or []
+    if children:
+        safe_print(f"\n[下属子代理 ({len(children)} 个直属节点)]")
+        parent_wk = float(t["weeklyPct"] or 0.0)
+        for ch_n in children[:25]:
+            ct = ch_n["tree"]
+            share = (100.0 * ct["weeklyPct"] / parent_wk) if parent_wk > 1e-9 else 0.0
+            role = ch_n.get("agentName") or "child"
+            tag = "[链]" if ch_n.get("linkSource") == "transcript" else ""
+            safe_print(
+                f"  ├─ [{ch_n['shortId']}] ({role}{tag}) {_clip_cols(ch_n['title'], 34)} | "
+                f"{ct['steps']}步 | {fmt_tok(ct['totTok'])} | -{ct['weeklyPct']:.5f}% ({share:.1f}%)"
+            )
+        if len(children) > 25:
+            safe_print(f"  └─ ... 还有 {len(children) - 25} 个子代理")
 
 
 def print_footer_hint():
     print(
         "\nMore commands: `agy-usage --help`  "
-        "(--live | --models | --steps N | --monitor | --expand-subagents)"
+        "(--live | --models | --sessions | --session ID | --steps N | --monitor)"
     )
 
 
@@ -3421,6 +3557,8 @@ def build_arg_parser():
         "  agy-usage --preset ultra_5x   Set cold-start model rate preset (Ultra 5x/20x only)\n"
         "  agy-usage --backfill          Backfill missing tokens/step models from transcripts\n"
         "  agy-usage --repair-mojibake   Fix Windows GBK-decoded Chinese workspace names safely\n"
+        "  agy-usage --sessions          Inspect per-session & subagent tree quota telemetry\n"
+        "  agy-usage --session 0059ed5e  Inspect model/tool/step breakdown for one session\n"
     )
     parser = argparse.ArgumentParser(
         prog="agy-usage",
@@ -3457,6 +3595,15 @@ def build_arg_parser():
         action="store_true",
         help="Repair Windows GBK-decoded Chinese workspace names in ledger.jsonl (creates backup)",
     )
+
+    g_sess = parser.add_argument_group("Session & Subagent Telemetry (Read-Only)")
+    g_sess.add_argument("--sessions", action="store_true", help="Show fine-grained session & subagent tree overview")
+    g_sess.add_argument("--session", type=str, default=None, metavar="ID_OR_TITLE", help="Inspect one session/subagent tree in detail")
+    g_sess.add_argument("--window", choices=("today", "24h", "week", "7d", "all"), default=None, help="Session telemetry time window")
+    g_sess.add_argument("--days", type=int, default=None, metavar="N", help="Look back N days for session telemetry (0 = all)")
+    g_sess.add_argument("--project", type=str, default="", help="Filter sessions by project name")
+    g_sess.add_argument("--top", type=int, default=20, metavar="N", help="Max sessions to display (default 20)")
+    g_sess.add_argument("--show-orphans", action="store_true", help="List unparented background agents separately instead of grouping")
     return parser
 
 
@@ -3475,6 +3622,27 @@ def main():
             )
             for (bad, good), cnt in sorted(res["changes"].items(), key=lambda kv: kv[1], reverse=True):
                 safe_print(f"  - {bad} -> {good} ({cnt} 处)")
+        return
+
+    if args.session:
+        eff_win = args.window if args.window is not None else ("all" if args.days is None else "7d")
+        print_session_detail_report(
+            args.session,
+            window=eff_win,
+            days=args.days,
+            group_orphans=(not args.show_orphans),
+        )
+        return
+
+    if args.sessions:
+        eff_win = args.window or "week"
+        print_sessions_report(
+            window=eff_win,
+            days=args.days,
+            project=args.project,
+            top_n=args.top,
+            group_orphans=(not args.show_orphans),
+        )
         return
 
     if args.monitor_watch or args.monitor or args.monitor_changes:
