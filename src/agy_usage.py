@@ -2855,11 +2855,16 @@ def apply_local_token_correction(
             ck["dgw_active"] = dg if (dg > 0.0 and not ck.get("idle")) else 0.0
 
     # --- Rule B: Live tail un-settled Gemini pre-reservation correction ---
+    tail_ts = float(out[-1]["ts"])
     seg_start = len(out) - 1
     while seg_start > 0:
         wr = out[seg_start]["window_resets"]
-        if wr.get("g5") or wr.get("gw"):
+        if wr.get("gw"):
             break
+        if wr.get("g5"):
+            gap = float(out[seg_start]["ts"]) - float(out[seg_start - 1]["ts"])
+            if gap > 300.0 or (tail_ts - float(out[seg_start]["ts"])) > 6.0 * 3600.0:
+                break
         seg_start -= 1
     seg = out[seg_start:]
     has_5h_pool = any(
@@ -2867,9 +2872,28 @@ def apply_local_token_correction(
         for c in seg
     )
     if len(seg) >= 2 and has_5h_pool and ratio < 0.90:
-        invs = [float(c["raw_gw"]) - ratio * float(c["raw_g5"]) for c in seg]
+        invs = [float(seg[0]["raw_gw"]) - ratio * float(seg[0]["raw_g5"])]
+        for k in range(1, len(seg)):
+            dgw_k = float(seg[k]["raw_gw"]) - float(seg[k - 1]["raw_gw"])
+            if seg[k]["window_resets"].get("g5"):
+                dg5_post = float(seg[k]["raw_g5"])
+                dinv_raw = dgw_k - ratio * dg5_post
+                if dinv_raw < 0.0:
+                    dinv_k = dinv_raw
+                elif dg5_post >= 0.90 and dgw_k >= 0.70 and dinv_raw <= 2.5:
+                    dinv_k = dinv_raw
+                else:
+                    dinv_k = 0.0
+            else:
+                dg5_k = float(seg[k]["raw_g5"]) - float(seg[k - 1]["raw_g5"])
+                dinv_k = dgw_k - ratio * dg5_k
+            invs.append(invs[-1] + dinv_k)
         inv_base = min(invs[:-1])
         ex_tail = invs[-1] - inv_base
+        last_base = max(
+            (k for k in range(len(seg) - 1) if (invs[k] - inv_base) <= 0.05),
+            default=0,
+        )
         if ex_tail >= 0.45:
             p_start_inv = None
             for k in range(1, len(seg)):
@@ -2877,7 +2901,7 @@ def apply_local_token_correction(
                     p_start_inv = k
                     break
             p_start_open = next(
-                (k for k in range(1, len(seg)) if float(seg[k].get("unmatched_preres_open_gw") or 0.0) > 0.05),
+                (k for k in range(last_base + 1, len(seg)) if float(seg[k].get("unmatched_preres_open_gw") or 0.0) > 0.05),
                 None,
             )
             cands_p = [k for k in (p_start_inv, p_start_open) if k is not None]
@@ -2905,6 +2929,14 @@ def apply_local_token_correction(
                 )
                 gw_before = float(seg[p_start - 1]["gw"])
                 t_pre = float(seg[p_start - 1]["ts"])
+                if (
+                    q_legacy > 0.0
+                    and net_open_pre_w > 0.45
+                    and float(seg[-1]["gw"]) - q_legacy < gw_before - 0.05
+                    and float(seg[-1]["gw"]) - net_open_pre_w >= gw_before - 0.05
+                ):
+                    pre_strip = net_open_pre_w
+                    q_legacy = 0.0
                 if (
                     pre_strip > 0.05
                     and float(seg[-1]["gw"]) > gw_before + 0.05

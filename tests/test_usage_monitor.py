@@ -1714,6 +1714,89 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertIn("recWk.coveragePartial", self.dashboard_ui.DASHBOARD_HTML)
         self.assertIn("useMonSpan", self.dashboard_ui.DASHBOARD_HTML)
 
+    def test_prereservation_continuity_across_5h_reset_and_offline_guard(self):
+        base_ts = 1795850000.0
+        r5_old = "2099-01-01T10:00:00Z"
+        r5_new = "2099-01-01T15:00:00Z"
+        rw = "2099-01-07T07:00:00Z"
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        def _row(dt_sec, g5, gw, r5, ev=None, act=1, idle=5.0):
+            return {
+                "ts": base_ts + dt_sec,
+                "iso": _iso(base_ts + dt_sec),
+                "ok": True,
+                "idleSec": idle,
+                "localActive": act,
+                "g5": g5,
+                "gw": gw,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": list(ev or []),
+                "resets": {"g5": r5, "gw": rw, "c5": "", "cw": ""},
+            }
+
+        since_dt = datetime.fromtimestamp(base_ts - 60.0)
+
+        # 1. Unsettled pre-reservation + partial rollback crossing an online reset:g5 must NOT leak to external
+        rows_pending = [
+            _row(0.0, 2.0, 10.00, r5_old),
+            _row(60.0, 3.0, 11.00, r5_old),
+            _row(120.0, 3.0, 10.75, r5_old, ev=["rollback:gw(-0.2500%)"]),
+            _row(180.0, 0.0, 10.75, r5_new, ev=["reset:g5"]),
+            _row(240.0, 0.0, 10.75, r5_new),
+        ]
+        rec_p = self.agy_usage.reconcile_shared_pools(
+            [], rows_pending, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertGreater(rec_p["pendingPreReservation"], 0.7)
+        self.assertAlmostEqual(rec_p["externalTotal"], 0.0, places=3)
+
+        # 2. Genuine external 4:1 spend after online reset:g5 alongside pending pre-reservation is preserved
+        rows_with_ext = [
+            _row(0.0, 2.0, 10.00, r5_old),
+            _row(60.0, 3.0, 11.00, r5_old),
+            _row(120.0, 0.0, 11.00, r5_new, ev=["reset:g5"]),
+            _row(180.0, 2.0, 11.50, r5_new, act=0, idle=300.0),
+            _row(240.0, 2.0, 11.50, r5_new, act=0, idle=360.0),
+        ]
+        rec_e = self.agy_usage.reconcile_shared_pools(
+            [], rows_with_ext, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertAlmostEqual(rec_e["pendingPreReservation"], 1.0, places=3)
+        self.assertAlmostEqual(rec_e["externalTotal"], 0.50, delta=0.05)
+
+        # 3. Offline sleep gap (>300s) across reset:g5 must break continuity and keep external spend intact
+        rows_offline = [
+            _row(0.0, 2.0, 10.00, r5_old, act=0, idle=200.0),
+            _row(60.0, 2.0, 10.00, r5_old, act=0, idle=260.0),
+            _row(1860.0, 0.0, 11.20, r5_new, ev=["reset:g5"], act=0, idle=1800.0),
+            _row(1920.0, 0.0, 11.20, r5_new, act=0, idle=1860.0),
+        ]
+        rec_off = self.agy_usage.reconcile_shared_pools(
+            [], rows_offline, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertAlmostEqual(rec_off["pendingPreReservation"], 0.0, places=4)
+        self.assertAlmostEqual(rec_off["externalTotal"], 1.20, places=3)
+
+        # 4. Pass 1.5 pairs +1.0% open before online reset:g5 with exact -1.0% TTL refund after reset:g5
+        rows_pair = [
+            _row(0.0, 0.0, 10.00, r5_old),
+            _row(60.0, 1.80, 11.20, r5_old),
+            _row(120.0, 0.0, 11.20, r5_new, ev=["reset:g5"]),
+            _row(180.0, 0.40, 11.30, r5_new),
+            _row(240.0, 0.40, 10.30, r5_new, ev=["rollback:gw(-1.0000%)"]),
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(rows_pair, five_h_to_weekly=0.25)
+        self.assertTrue(tl[1]["preres_paired"])
+        self.assertAlmostEqual(tl[1]["dgw"], 0.20, places=4)
+        self.assertAlmostEqual(tl[1]["g5"], 1.80, places=4)
+        self.assertAlmostEqual(tl[3]["dgw"], 0.10, places=4)
+        self.assertAlmostEqual(tl[4]["gw"], 10.30, places=4)
+        self.assertAlmostEqual(tl[4]["dgw"], 0.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
