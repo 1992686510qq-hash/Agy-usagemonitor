@@ -15,6 +15,7 @@ import os
 import shutil
 import statistics
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -642,6 +643,203 @@ def _collect_recorded_index(rows):
                 for k in keys:
                     recorded_windows.setdefault(k, []).append(win)
     return recorded_steps, recorded_windows, conv_workspaces
+
+
+_LIVE_TR_CACHE_LOCK = threading.Lock()
+_LIVE_TR_CACHE = {}
+
+
+def clear_live_transcript_cache():
+    """Clear cached per-transcript parsed step list."""
+    with _LIVE_TR_CACHE_LOCK:
+        _LIVE_TR_CACHE.clear()
+
+
+def _read_transcript_billed_steps_cached(tp, mtime_ns, size):
+    """Parse and cache billed steps from a compact transcript.jsonl keyed by `(mtime_ns, size)`."""
+    cache_tp = os.path.normcase(os.path.abspath(tp))
+    with _LIVE_TR_CACHE_LOCK:
+        cached = _LIVE_TR_CACHE.get(cache_tp)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+    parsed = []
+    seen_keys = set()
+    try:
+        with open(tp, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if (
+                    '"input_tokens"' not in line
+                    and '"cache_read_tokens"' not in line
+                    and '"output_tokens"' not in line
+                    and '"CHECKPOINT"' not in line
+                ):
+                    continue
+                s_ln = line.strip()
+                if not s_ln:
+                    continue
+                try:
+                    obj = json.loads(s_ln)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("step_index") is None:
+                    continue
+                try:
+                    step_idx = int(obj["step_index"])
+                except (TypeError, ValueError):
+                    continue
+                in_t = int(obj.get("input_tokens") or 0)
+                cr_t = int(obj.get("cache_read_tokens") or 0)
+                out_t = int(obj.get("output_tokens") or 0)
+                if in_t <= 0 and cr_t <= 0 and out_t <= 0:
+                    continue
+                at_str = str(obj.get("created_at") or "").strip()
+                s_key = _step_identity_key(step_idx, at_str)
+                if s_key in seen_keys:
+                    continue
+                seen_keys.add(s_key)
+                ep = parse_iso_epoch(at_str)
+                sm = str(obj.get("model") or "").strip()
+                parsed.append([step_idx, ep, at_str, sm, in_t, cr_t, out_t])
+    except Exception:
+        return []
+
+    first_m = ""
+    for st in parsed:
+        if st[3]:
+            first_m = st[3]
+            break
+    last_m = first_m
+    final_steps = []
+    for st in parsed:
+        m_val = st[3]
+        if m_val:
+            last_m = m_val
+        else:
+            m_val = last_m
+        final_steps.append((st[0], st[1], st[2], m_val or "auto", st[4], st[5], st[6]))
+
+    with _LIVE_TR_CACHE_LOCK:
+        _LIVE_TR_CACHE[cache_tp] = (mtime_ns, size, final_steps)
+    return final_steps
+
+
+def collect_live_unrecorded_turns(ledger_rows, cutoff_ts, brain_dir=None):
+    """
+    Pure read-only overlay of in-flight / not-yet-synced transcript steps since `cutoff_ts`.
+    Returns virtual turn dicts (`status='in_flight'`) deduplicated against `ledger_rows`
+    for attribution reconciliation and hourly buckets only (never persisted or used for calibration).
+    """
+    bdir = brain_dir or BRAIN_DIR
+    if not bdir or not os.path.isdir(bdir):
+        return []
+
+    rec_steps_map, rec_wins_map, ws_map = _collect_recorded_index(ledger_rows or [])
+    rec_ranges_map = {}
+    for r in ledger_rows or []:
+        if r.get("tokenSteps"):
+            continue
+        tok = r.get("tokens") or {}
+        st_s = tok.get("stepStart")
+        st_e = tok.get("stepEnd")
+        if st_s is None or st_e is None:
+            continue
+        try:
+            rng = (int(st_s), int(st_e))
+        except (TypeError, ValueError):
+            continue
+        cuuid = str(r.get("conversationUuid") or "").strip()
+        cid = str(r.get("conversationId") or "").strip()
+        for k in (cuuid, cid, cid[:8] if cid else "", cuuid[:8] if cuuid else ""):
+            if k:
+                rec_ranges_map.setdefault(k, []).append(rng)
+
+    cut = float(cutoff_ts or 0.0)
+    virtual_rows = []
+    try:
+        entries = list(os.scandir(bdir))
+    except OSError:
+        return []
+
+    for ent in entries:
+        if not ent.is_dir():
+            continue
+        conv_uuid = ent.name
+        tp = os.path.join(ent.path, ".system_generated", "logs", "transcript.jsonl")
+        try:
+            st = os.stat(tp)
+        except OSError:
+            continue
+        if cut > 0.0 and st.st_mtime < (cut - 60.0):
+            continue
+
+        steps = _read_transcript_billed_steps_cached(tp, st.st_mtime_ns, st.st_size)
+        if not steps:
+            continue
+
+        rec_steps = set()
+        rec_steps.update(rec_steps_map.get(conv_uuid, ()))
+        rec_steps.update(rec_steps_map.get(conv_uuid[:8], ()))
+        rec_wins = list(rec_wins_map.get(conv_uuid, ())) + list(rec_wins_map.get(conv_uuid[:8], ()))
+        rec_rngs = list(rec_ranges_map.get(conv_uuid, ())) + list(rec_ranges_map.get(conv_uuid[:8], ()))
+
+        by_hr_model = {}
+        for si, ep, at_str, m_name, in_t, cr_t, out_t in steps:
+            eff_ep = float(ep) if ep is not None else float(st.st_mtime)
+            if cut > 0.0 and eff_ep < cut:
+                continue
+            if _is_step_excluded(si, at_str, rec_steps):
+                continue
+            if rec_rngs and any(ra <= si <= rb for ra, rb in rec_rngs):
+                continue
+            if ep is not None and rec_wins and any(ws <= ep <= we for ws, we in rec_wins):
+                continue
+            hr_key = datetime.fromtimestamp(eff_ep).strftime("%Y-%m-%d %H")
+            by_hr_model.setdefault((hr_key, m_name), []).append(
+                (si, eff_ep, at_str, m_name, in_t, cr_t, out_t)
+            )
+
+        ws = ws_map.get(conv_uuid) or ws_map.get(conv_uuid[:8]) or "-"
+        for (_hr_key, m_name), grp in by_hr_model.items():
+            s_ep = min(x[1] for x in grp)
+            e_ep = max(x[1] for x in grp)
+            tin = sum(x[4] for x in grp)
+            tcr = sum(x[5] for x in grp)
+            tout = sum(x[6] for x in grp)
+            virtual_rows.append(
+                {
+                    "ts": round(float(e_ep), 3),
+                    "startTs": round(float(s_ep), 3),
+                    "startIso": datetime.fromtimestamp(s_ep).astimezone().isoformat(timespec="seconds"),
+                    "endIso": datetime.fromtimestamp(e_ep).astimezone().isoformat(timespec="seconds"),
+                    "durationSec": round(max(0.0, e_ep - s_ep), 2),
+                    "conversationId": conv_uuid[:8],
+                    "conversationUuid": conv_uuid,
+                    "workspace": ws,
+                    "workspacePath": "",
+                    "model": m_name,
+                    "invocations": len(grp),
+                    "terminationReason": "IN_FLIGHT_OVERLAY",
+                    "status": "in_flight",
+                    "source": "live_transcript",
+                    "tokens": {
+                        "input": tin,
+                        "cacheRead": tcr,
+                        "output": tout,
+                        "total": tin + tcr + tout,
+                        "billedSteps": len(grp),
+                        "stepStart": grp[0][0],
+                        "stepEnd": grp[-1][0],
+                        "models": [m_name],
+                    },
+                    "tokenSteps": [
+                        {"step": x[0], "at": x[2], "model": x[3], "in": x[4], "cache": x[5], "out": x[6]}
+                        for x in grp
+                    ],
+                    "pools": {},
+                }
+            )
+    return virtual_rows
 
 
 def _build_synced_turn_entry(conv_uuid, group_items, workspace):
@@ -3008,16 +3206,27 @@ def reconcile_shared_pools(
                 five_h_to_weekly=five_h_to_weekly,
             )
 
+    clean_list = mon_summary.get("clean_rows") or []
+    has_mon = len(clean_list) > 0
+    eff_since_dt = since_dt
+    coverage_partial = False
+    if until_dt is None and has_mon:
+        ts_vals = [float(c["ts"]) for c in clean_list if c.get("ts") is not None]
+        if ts_vals:
+            first_mon_ts = min(ts_vals)
+            if first_mon_ts > (s_ts + 300.0):
+                eff_since_dt = datetime.fromtimestamp(first_mon_ts)
+                coverage_partial = True
+
     period_sum = summarize_period(
         ledger_rows or [],
-        since_dt,
+        eff_since_dt,
         weekly_rates,
         until_dt=until_dt,
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
-    has_mon = len(mon_summary.get("clean_rows") or []) > 0
     live_pools = (live_snap or {}).get("pools") or {}
 
     def _build_one(mon_key, live_key, local_est, span_fallback):
@@ -3065,6 +3274,8 @@ def reconcile_shared_pools(
 
     return {
         "sinceIso": since_dt.strftime("%Y-%m-%d %H:%M"),
+        "coveragePartial": coverage_partial,
+        "coverageSinceIso": eff_since_dt.strftime("%Y-%m-%d %H:%M"),
         "hasMonitor": has_mon,
         "hasFallbackEst": bool(period_sum["has_fallback_est"]),
         "period": period_sum,
@@ -3073,7 +3284,7 @@ def reconcile_shared_pools(
     }
 
 
-def print_shared_pool_reconciliation(rec_gem, rec_cg):
+def print_shared_pool_reconciliation(rec_gem, rec_cg, live_info=None):
     print("\n=== 共享池周对账（已去噪: 本机 vs 外部/群友）===")
     hdr = (
         f"{pad_r('共享池 (周周期)', 18)} | {pad_l('全池总耗', 10)} | "
@@ -3102,6 +3313,12 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg):
         notes.append(f"已按本机 Token 修正预扣错位 {gem['tokenCorrectedGw']:.2f}%")
     if float(gem.get("pendingPreReservation") or 0.0) > 0.05:
         notes.append(f"当前尾部含未结算预扣约 {gem['pendingPreReservation']:.2f}%（已按 Token 暂扣除）")
+    if rec_gem.get("coveragePartial") and rec_gem.get("coverageSinceIso"):
+        notes.append(f"监控覆盖自 {rec_gem['coverageSinceIso']} 起，共享池分账已按同区间对齐")
+    if live_info and live_info.get("steps", 0) > 0 and float(live_info.get("estGw") or 0.0) > 0.0:
+        notes.append(
+            f"含进行中/待入账并发会话 -{live_info['estGw']:.4f}%（{live_info['steps']} 步，已实时归入本机）"
+        )
     if notes:
         print("* 对账修正：" + "；".join(notes) + "。")
 
@@ -3312,6 +3529,20 @@ def main():
         print("* 注：" + "；".join(notes) + "。")
 
     if monitor_rows:
+        live_cutoff = min(quota_wk_start, cg_wk_start).timestamp()
+        live_rows = collect_live_unrecorded_turns(rows, live_cutoff)
+        attr_rows = rows + live_rows
+        live_est_gw = 0.0
+        live_steps = 0
+        for lr in live_rows:
+            live_steps += int((lr.get("tokens") or {}).get("billedSteps") or 0)
+            if not is_third_party_model(lr.get("model")):
+                est_v = row_theoretical_weekly(
+                    lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                )
+                if est_v:
+                    live_est_gw += float(est_v)
+
         raw_clean = (
             base_clean
             if (base_clean is not None and abs(five_h_to_w - 0.25) < 1e-4)
@@ -3319,7 +3550,7 @@ def main():
         )
         corrected_all, _ = apply_local_token_correction(
             raw_clean,
-            rows,
+            attr_rows,
             weekly_rates,
             five_h_to_weekly=five_h_to_w,
             rate_preset=rate_preset,
@@ -3329,7 +3560,7 @@ def main():
             monitor_rows, corrected_all, since_ts=quota_wk_start.timestamp()
         )
         rec_gem = reconcile_shared_pools(
-            rows,
+            attr_rows,
             monitor_rows,
             weekly_rates,
             quota_wk_start,
@@ -3345,7 +3576,7 @@ def main():
                 monitor_rows, corrected_all, since_ts=cg_wk_start.timestamp()
             )
             rec_cg = reconcile_shared_pools(
-                rows,
+                attr_rows,
                 monitor_rows,
                 weekly_rates,
                 cg_wk_start,
@@ -3354,7 +3585,11 @@ def main():
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,
             )
-        print_shared_pool_reconciliation(rec_gem, rec_cg)
+        print_shared_pool_reconciliation(
+            rec_gem,
+            rec_cg,
+            live_info={"steps": live_steps, "estGw": live_est_gw},
+        )
 
     print_model_table(
         rows, weekly_rates, model_samples, rate_preset=rate_preset, rate_schedules=rate_schedules

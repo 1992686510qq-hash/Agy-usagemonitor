@@ -28,7 +28,7 @@ from common import (
     parse_iso_epoch,
     parse_local_naive,
 )
-from paths import DATA_DIR, HOOKS_JSON_PATH, LEDGER_PATH, MONITOR_LOG
+from paths import ACTIVE_DIR, DATA_DIR, HOOKS_JSON_PATH, LEDGER_PATH, MONITOR_LOG
 
 DEFAULT_POOL_LABELS = {
     "gemini_5h": "Gemini 5h",
@@ -46,6 +46,7 @@ _CORR_TL_CACHE = {"key": None, "result": None}
 
 
 def _clear_caches():
+    agy_usage.clear_live_transcript_cache()
     with _DATA_CACHE_LOCK:
         _MON_ROWS_CACHE["key"] = None
         _MON_ROWS_CACHE["rows"] = None
@@ -104,6 +105,7 @@ def _apply_token_corr_cached(
     five_h_to_weekly,
     rate_preset,
     rate_schedules=None,
+    live_sig=None,
 ):
     if not raw_clean_all:
         return [], {"tokenCorrectedGw": 0.0, "pendingPreReservationGw": 0.0}
@@ -117,7 +119,7 @@ def _apply_token_corr_cached(
         for k, v in sorted((rate_schedules or {}).items())
     )
     cache_key = (
-        (mon_key, ledger_key, round(float(five_h_to_weekly), 6), str(rate_preset or "none"), sched_sig)
+        (mon_key, ledger_key, round(float(five_h_to_weekly), 6), str(rate_preset or "none"), sched_sig, live_sig)
         if (mon_key is not None and ledger_key is not None)
         else None
     )
@@ -877,6 +879,14 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     """Build complete JSON payload for the Extensions sidebar dashboard."""
     now = datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if window == "today":
+        win_start_dt = today_start
+    elif window == "7d":
+        win_start_dt = now - timedelta(days=7)
+    else:
+        window = "24h"
+        win_start_dt = now - timedelta(hours=24)
+
     rate_preset = agy_usage.get_rate_preset()
     app_ver_info = detect_antigravity_app_version()
 
@@ -974,6 +984,16 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         recent_rows = []
         missing_tok = 0
 
+    live_cutoff_ts = max(
+        now.timestamp() - 7.0 * 86400.0,
+        min(today_start, win_start_dt, quota_wk_start, cg_wk_start).timestamp(),
+    )
+    live_rows = agy_usage.collect_live_unrecorded_turns(ledger_rows, live_cutoff_ts)
+    attr_rows = ledger_rows + live_rows
+    live_steps_tot = sum(int((r.get("tokens") or {}).get("billedSteps") or 0) for r in live_rows)
+    max_live_ts = max((float(r.get("ts") or 0.0) for r in live_rows), default=0.0)
+    live_sig = (len(live_rows), live_steps_tot, round(max_live_ts, 1))
+
     raw_clean_all = (
         base_clean
         if abs(five_h_to_w - 0.25) < 1e-4
@@ -983,11 +1003,12 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         mon_stat_key,
         ledger_stat_key,
         raw_clean_all,
-        ledger_rows,
+        attr_rows,
         weekly_rates,
         five_h_to_w,
         rate_preset,
         rate_schedules=rate_schedules,
+        live_sig=live_sig,
     )
     live_snap = _sanitize_live_snap_against_clean(live_snap, clean_all)
 
@@ -1019,14 +1040,6 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     pool_order = [k for k in pool_order if k in pools_out]
     billing_mode = (live_snap or {}).get("billingMode") or ("subscription" if pools_out else "offline")
 
-    if window == "today":
-        win_start_dt = today_start
-    elif window == "7d":
-        win_start_dt = now - timedelta(days=7)
-    else:
-        window = "24h"
-        win_start_dt = now - timedelta(hours=24)
-
     cutoff_ts = win_start_dt.timestamp()
     mon_win = [r for r in mon_all if agy_monitor._row_ts(r) >= cutoff_ts]
     win_summary = agy_monitor.summarize_clean_rows(mon_win, clean_all, since_ts=cutoff_ts)
@@ -1050,13 +1063,13 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     clean_7d = [c for c in clean_all if c["ts"] >= ts_7d]
 
     rec_today = agy_usage.reconcile_shared_pools(
-        ledger_rows, mon_all, weekly_rates, today_start,
+        attr_rows, mon_all, weekly_rates, today_start,
         live_snap=live_snap, mon_summary=today_mon_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
     rec_wk_gem = agy_usage.reconcile_shared_pools(
-        ledger_rows, mon_all, weekly_rates, quota_wk_start,
+        attr_rows, mon_all, weekly_rates, quota_wk_start,
         live_snap=live_snap, mon_summary=wk_gem_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
@@ -1065,18 +1078,65 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         rec_wk_gem
         if cg_wk_start == quota_wk_start
         else agy_usage.reconcile_shared_pools(
-            ledger_rows, mon_all, weekly_rates, cg_wk_start,
+            attr_rows, mon_all, weekly_rates, cg_wk_start,
             live_snap=live_snap, mon_summary=wk_cg_summary,
             five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
             rate_schedules=rate_schedules,
         )
     )
     rec_win = agy_usage.reconcile_shared_pools(
-        ledger_rows, mon_all, weekly_rates, win_start_dt,
+        attr_rows, mon_all, weekly_rates, win_start_dt,
         live_snap=live_snap, mon_summary=win_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
+
+    # Compute live overlay & uncalibrated-token metrics for anti-misattribution hints
+    active_hooks_cnt = 0
+    if ACTIVE_DIR and os.path.isdir(ACTIVE_DIR):
+        try:
+            active_hooks_cnt = sum(1 for fn in os.listdir(ACTIVE_DIR) if fn.endswith(".json"))
+        except OSError:
+            active_hooks_cnt = 0
+
+    eff_wk_cut = parse_local_naive(rec_wk_gem.get("coverageSinceIso") or "")
+    eff_wk_ts = eff_wk_cut.timestamp() if eff_wk_cut else quota_wk_start.timestamp()
+    live_convs_wk = set()
+    live_steps_wk = 0
+    live_est_gw = 0.0
+    live_est_cw = 0.0
+    for lr in live_rows:
+        if float(lr.get("ts") or 0.0) < eff_wk_ts:
+            continue
+        live_convs_wk.add(lr.get("conversationUuid") or lr.get("conversationId") or "")
+        live_steps_wk += int((lr.get("tokens") or {}).get("billedSteps") or 0)
+        est_v = agy_usage.row_theoretical_weekly(
+            lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        if est_v is not None:
+            if agy_usage.is_third_party_model(lr.get("model")):
+                live_est_cw += float(est_v)
+            else:
+                live_est_gw += float(est_v)
+
+    uncal_tok_win = 0
+    for ar in attr_rows:
+        if ar.get("status") == "long_gap" or float(ar.get("ts") or 0.0) < cutoff_ts:
+            continue
+        est_v, _, _ = agy_usage.row_theoretical_weekly_info(
+            ar, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        if est_v is None:
+            uncal_tok_win += int((ar.get("tokens") or {}).get("total") or 0)
+
+    live_overlay = {
+        "turns": len(live_convs_wk),
+        "steps": live_steps_wk,
+        "estGw": round(live_est_gw, 4),
+        "estCw": round(live_est_cw, 4),
+        "uncalibratedTok": uncal_tok_win,
+        "activeHooks": active_hooks_cnt,
+    }
 
     clean_win = win_summary.get("clean_rows") or []
     chg_candidates = []
@@ -1180,11 +1240,15 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         "reconciliation": {
             "today": {
                 "hasFallbackEst": rec_today["hasFallbackEst"],
+                "coveragePartial": bool(rec_today.get("coveragePartial")),
+                "coverageSinceIso": rec_today.get("coverageSinceIso") or rec_today.get("sinceIso") or "",
                 "gemini": rec_today["gemini"],
                 "claude_gpt": rec_today["claude_gpt"],
             },
             "week": {
                 "geminiSince": rec_wk_gem["sinceIso"],
+                "coveragePartial": bool(rec_wk_gem.get("coveragePartial")),
+                "coverageSinceIso": rec_wk_gem.get("coverageSinceIso") or rec_wk_gem["sinceIso"],
                 "claudeGptSince": rec_wk_cg["sinceIso"],
                 "hasFallbackEst": rec_wk_gem["hasFallbackEst"],
                 "gemini": rec_wk_gem["gemini"],
@@ -1192,10 +1256,13 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             },
             "window": {
                 "hasFallbackEst": rec_win["hasFallbackEst"],
+                "coveragePartial": bool(rec_win.get("coveragePartial")),
+                "coverageSinceIso": rec_win.get("coverageSinceIso") or rec_win.get("sinceIso") or "",
                 "gemini": rec_win["gemini"],
                 "claude_gpt": rec_win["claude_gpt"],
             },
         },
+        "liveOverlay": live_overlay,
         "monitor": {
             "window": window,
             "totalTicksAll": all_summary["total_rows"],
@@ -1229,7 +1296,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 window,
                 now,
                 win_start_dt,
-                ledger_rows,
+                attr_rows,
                 clean_win,
                 weekly_rates,
                 rate_preset=rate_preset,
@@ -1237,7 +1304,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             ),
             "externalBursts": _build_external_bursts(
                 clean_win,
-                ledger_rows,
+                attr_rows,
                 weekly_rates,
                 max_bursts=60 if window == "7d" else 24,
                 five_h_ratio=gem_ratio,
@@ -1246,7 +1313,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             ),
             "externalBursts24h": _build_external_bursts(
                 clean_24h,
-                ledger_rows,
+                attr_rows,
                 weekly_rates,
                 max_bursts=24,
                 five_h_ratio=gem_ratio,
@@ -1255,7 +1322,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             ),
             "externalBursts7d": _build_external_bursts(
                 clean_7d,
-                ledger_rows,
+                attr_rows,
                 weekly_rates,
                 max_bursts=60,
                 five_h_ratio=gem_ratio,
