@@ -6,6 +6,7 @@ Uses Python 3.9+ stdlib only (works on macOS, Linux, and Windows).
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -89,7 +90,52 @@ def _preserve_hook_enabled(hooks_path):
     return True
 
 
-def install_plugin(plugin_dir=None, python_exe=None, with_cli=False, cli_path=None):
+def _is_dir_in_path(dir_path):
+    target = os.path.normcase(os.path.normpath(os.path.abspath(dir_path)))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        if os.path.normcase(os.path.normpath(cleaned)) == target:
+            return True
+    return False
+
+
+def _add_dir_to_user_path_win(dir_path):
+    if os.name != "nt":
+        return False
+    import winreg
+
+    target_abs = os.path.normpath(os.path.abspath(dir_path))
+    target_norm = os.path.normcase(target_abs)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        try:
+            cur_val, val_type = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            cur_val, val_type = "", winreg.REG_EXPAND_SZ
+        parts = [p for p in str(cur_val or "").split(";") if p.strip()]
+        if any(os.path.normcase(os.path.normpath(p.strip().strip('"'))) == target_norm for p in parts):
+            return False
+        new_parts = parts + [target_abs]
+        write_type = val_type if val_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ
+        winreg.SetValueEx(key, "Path", 0, write_type, ";".join(new_parts))
+
+    cur_proc_path = os.environ.get("PATH", "")
+    if not _is_dir_in_path(target_abs):
+        os.environ["PATH"] = f"{cur_proc_path}{os.pathsep}{target_abs}" if cur_proc_path else target_abs
+    try:
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x001A
+        SMTO_ABORTIFHUNG = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 2000, None
+        )
+    except Exception:
+        pass
+    return True
+
+
+def install_plugin(plugin_dir=None, python_exe=None, with_cli=False, cli_path=None, add_to_path=False):
     py_exe = os.path.abspath(python_exe or sys.executable)
     _check_python_version(py_exe)
 
@@ -169,10 +215,13 @@ def install_plugin(plugin_dir=None, python_exe=None, with_cli=False, cli_path=No
 
     # 5. Optional CLI wrapper
     installed_cli = None
+    cli_in_path = False
+    cli_path_added = False
     if with_cli:
         usage_script = os.path.join(sidecar_dir, "agy_usage.py")
         cli_dst = os.path.abspath(os.path.expanduser(cli_path or default_cli_path()))
-        os.makedirs(os.path.dirname(cli_dst), exist_ok=True)
+        cli_dir = os.path.dirname(cli_dst)
+        os.makedirs(cli_dir, exist_ok=True)
         if os.name == "nt" or cli_dst.lower().endswith(".cmd"):
             content = f'@echo off\r\n"{py_exe}" "{usage_script}" %*\r\n'
             with open(cli_dst, "w", encoding="utf-8") as f:
@@ -184,6 +233,11 @@ def install_plugin(plugin_dir=None, python_exe=None, with_cli=False, cli_path=No
             st = os.stat(cli_dst)
             os.chmod(cli_dst, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         installed_cli = cli_dst
+        cli_in_path = _is_dir_in_path(cli_dir)
+        if add_to_path and os.name == "nt" and not cli_in_path:
+            cli_path_added = _add_dir_to_user_path_win(cli_dir)
+            if cli_path_added:
+                cli_in_path = True
 
     return {
         "pluginDir": target_dir,
@@ -191,6 +245,8 @@ def install_plugin(plugin_dir=None, python_exe=None, with_cli=False, cli_path=No
         "python": py_exe,
         "hookEnabled": hook_enabled,
         "cliPath": installed_cli,
+        "cliInPath": cli_in_path,
+        "cliPathAdded": cli_path_added,
     }
 
 
@@ -294,6 +350,7 @@ def main():
     p_inst.add_argument("--python", dest="python_exe", default=None, help="Explicit Python >=3.9 path")
     p_inst.add_argument("--with-cli", action="store_true", help="Also install agy-usage CLI wrapper")
     p_inst.add_argument("--cli-path", default=None, help="Override CLI wrapper destination")
+    p_inst.add_argument("--add-to-path", action="store_true", help="Add Windows CLI directory to user PATH")
 
     p_un = sub.add_parser("uninstall", help="Uninstall plugin from Antigravity")
     p_un.add_argument("--plugin-dir", default=None, help="Override plugin directory")
@@ -310,6 +367,7 @@ def main():
             python_exe=args.python_exe,
             with_cli=args.with_cli,
             cli_path=args.cli_path,
+            add_to_path=args.add_to_path,
         )
         print(f"Installed Antigravity Usage Monitor v{_read_version()}")
         print(f"  Plugin dir : {info['pluginDir']}")
@@ -318,6 +376,16 @@ def main():
         print(f"  Hook state : {'ON' if info['hookEnabled'] else 'OFF'}")
         if info["cliPath"]:
             print(f"  CLI wrapper: {info['cliPath']}")
+            cli_dir = os.path.dirname(info["cliPath"])
+            if info.get("cliPathAdded"):
+                print(f"  User PATH  : added {cli_dir} (open a new terminal to run 'agy-usage')")
+            elif not info.get("cliInPath"):
+                hint = (
+                    "re-run with --add-to-path or add this folder to PATH"
+                    if os.name == "nt"
+                    else "add this folder to PATH"
+                )
+                print(f"  Note       : {cli_dir} is not on PATH ({hint})")
         print("\nNext: Enable 'usage-monitor' in Antigravity -> Extensions / Plugins.")
     elif args.cmd == "uninstall":
         info = uninstall_plugin(

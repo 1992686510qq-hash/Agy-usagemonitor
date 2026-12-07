@@ -4,14 +4,17 @@
 
 import hashlib
 import importlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from datetime import datetime
 from unittest import mock
 
@@ -1579,6 +1582,111 @@ class AgyUsageMonitorTests(unittest.TestCase):
             ledger_path=self.paths.LEDGER_PATH, brain_dir=brain_tmp, active_dir=self.paths.ACTIVE_DIR, min_age_sec=90.0
         )
         self.assertEqual(res_again["addedTurns"], 0)
+
+    def test_file_lock_cross_thread_exclusion(self):
+        lock_path = os.path.join(self.data_dir, "concurrent.lock")
+        target_path = os.path.join(self.data_dir, "concurrent.jsonl")
+        errors = []
+
+        def worker(tid):
+            try:
+                for step in range(25):
+                    with self.common.file_lock(lock_path, timeout_sec=5.0):
+                        with open(target_path, "a", encoding="utf-8") as f:
+                            f.write(json.dumps({"tid": tid, "step": step}) + "\n")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        with open(target_path, "r", encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows), 150)
+
+    def test_atomic_write_retries_transient_permission_error_and_unique_tmp(self):
+        target = os.path.join(self.data_dir, "atomic.json")
+        if os.name == "nt":
+            orig_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError("transient Win32 lock")
+                return orig_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=flaky_replace):
+                self.common.atomic_write_text(target, '{"ok": true}\n')
+
+            self.assertEqual(calls["n"], 3)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"ok": true}\n')
+
+        errors = []
+
+        def writer(tid):
+            try:
+                for i in range(10):
+                    self.common.atomic_write_text(target, json.dumps({"tid": tid, "i": i}))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        leftover = [n for n in os.listdir(self.data_dir) if ".tmp." in n]
+        self.assertEqual(leftover, [])
+
+    def test_detect_windows_registry_app_version_fallback(self):
+        self.common._APP_VER_CACHE["ts"] = 0.0
+        self.common._APP_VER_CACHE["info"] = None
+        if os.name == "nt":
+            with mock.patch.object(self.common, "_antigravity_main_log_candidates", return_value=[]):
+                with mock.patch.object(self.common, "_detect_windows_registry_app_version", return_value="2.38.0"):
+                    info = self.common.detect_antigravity_app_version()
+            self.assertEqual(info["version"], "2.38.0")
+        else:
+            self.assertEqual(self.common._detect_windows_registry_app_version(), "")
+
+    def test_print_model_table_preserves_long_tiered_model_names(self):
+        now_ts = time.time()
+        rows = [
+            {
+                "ts": now_ts,
+                "startTs": now_ts - 10.0,
+                "status": "ok",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "tokens": {"input": 1000, "cacheRead": 5000, "output": 200},
+                "tokenSteps": [
+                    {"step": 1, "model": "gemini-4-hydrogen-tiered-high", "in": 1000, "cache": 5000, "out": 200}
+                ],
+            },
+            {
+                "ts": now_ts + 5.0,
+                "startTs": now_ts,
+                "status": "ok",
+                "model": "gemini-4-hydrogen-tiered-xhigh",
+                "tokens": {"input": 2000, "cacheRead": 8000, "output": 400},
+                "tokenSteps": [
+                    {"step": 2, "model": "gemini-4-hydrogen-tiered-xhigh", "in": 2000, "cache": 8000, "out": 400}
+                ],
+            },
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.agy_usage.print_model_table(rows, {}, {})
+        out = buf.getvalue()
+        self.assertIn("gemini-4-hydrogen-tiered-high", out)
+        self.assertIn("gemini-4-hydrogen-tiered-xhigh", out)
 
 
 if __name__ == "__main__":

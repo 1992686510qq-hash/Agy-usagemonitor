@@ -2,16 +2,29 @@
 # -*- coding: utf-8 -*-
 """Shared formatting, timestamp parsing, cross-platform process & LS RPC quota helpers."""
 
+import contextlib
 import ctypes
 import json
 import os
 import plistlib
 import re
 import sys
+import threading
 import time
 import unicodedata
 import urllib.request
+import uuid
 from datetime import datetime
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 from paths import SIDECAR_STATE_PATH
 
@@ -368,15 +381,97 @@ def fetch_quota_best(timeout_sec=4.0):
     return None, int(round((time.time() - t0) * 1000))
 
 
-def atomic_write_text(path, content):
-    """Atomically write UTF-8 text via a temporary sibling file and os.replace."""
+_THREAD_LOCKS = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def file_lock(lock_path, timeout_sec=10.0):
+    """Cross-platform (POSIX flock / Windows msvcrt) exclusive file + thread lock."""
+    abs_lock = os.path.normcase(os.path.abspath(lock_path))
+    parent = os.path.dirname(abs_lock)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with _THREAD_LOCKS_GUARD:
+        tlock = _THREAD_LOCKS.get(abs_lock)
+        if tlock is None:
+            tlock = threading.Lock()
+            _THREAD_LOCKS[abs_lock] = tlock
+
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    if not tlock.acquire(timeout=max(0.05, float(timeout_sec))):
+        raise TimeoutError(f"Timed out waiting for thread lock: {abs_lock}")
+
+    lock_f = None
+    locked_os = False
+    try:
+        lock_f = open(abs_lock, "a+b")
+        fd = lock_f.fileno()
+        if fcntl is not None:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked_os = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for file lock: {abs_lock}")
+                    time.sleep(0.02)
+        elif os.name == "nt" and msvcrt is not None:
+            lock_f.seek(0, os.SEEK_END)
+            if lock_f.tell() == 0:
+                lock_f.write(b"\0")
+                lock_f.flush()
+            while True:
+                try:
+                    lock_f.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked_os = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for Windows file lock: {abs_lock}")
+                    time.sleep(0.02)
+        yield
+    finally:
+        if lock_f is not None:
+            if locked_os:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                    elif os.name == "nt" and msvcrt is not None:
+                        lock_f.seek(0)
+                        msvcrt.locking(lock_f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            try:
+                lock_f.close()
+            except OSError:
+                pass
+        tlock.release()
+
+
+def atomic_write_text(path, content, retries=5):
+    """Atomically write UTF-8 text via a unique temp file and os.replace (with Win32 retry)."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
-    tmp_path = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
+    tmp_path = os.path.join(
+        parent,
+        f".{os.path.basename(path)}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}",
+    )
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
-        os.replace(tmp_path, path)
+        max_attempts = max(1, int(retries)) if os.name == "nt" else 1
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         try:
             if os.path.exists(tmp_path):
@@ -437,6 +532,41 @@ def _antigravity_main_log_candidates():
     return cands
 
 
+def _detect_windows_registry_app_version():
+    """Best-effort read-only Antigravity DisplayVersion lookup from Windows Uninstall registry."""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    subkey_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey_path) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(root_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    try:
+                        with winreg.OpenKey(root_key, sub_name) as sub_key:
+                            disp_name, _ = winreg.QueryValueEx(sub_key, "DisplayName")
+                            if not str(disp_name or "").startswith("Antigravity"):
+                                continue
+                            disp_ver, _ = winreg.QueryValueEx(sub_key, "DisplayVersion")
+                            ver = str(disp_ver or "").strip()
+                            if ver:
+                                return ver
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return ""
+
+
 def detect_antigravity_app_version():
     """
     Detect installed Antigravity desktop version & when this version started running locally.
@@ -479,6 +609,8 @@ def detect_antigravity_app_version():
 
     if not cur_ver and log_entries:
         cur_ver = log_entries[-1][1]
+    if not cur_ver and os.name == "nt":
+        cur_ver = _detect_windows_registry_app_version()
 
     since_ts = None
     since_iso = ""
