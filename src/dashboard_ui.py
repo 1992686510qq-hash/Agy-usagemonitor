@@ -841,6 +841,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="svg-host" id="barChartHost">
         <div id="barTooltip" class="chart-tooltip"></div>
       </div>
+      <div id="barOverlayHint" style="display:none;font-size:10.5px;color:var(--um-muted);margin:-2px 0 6px;font-family:var(--um-mono);"></div>
     </div>
 
     <div class="sec-head">
@@ -1006,6 +1007,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         recNote: '按你电脑的 Token 记录算「我用的」，其余扣额计入「别人用的 / 休眠期间」。',
         pendingPreresNote: p => `当前含未结算预扣约 ${p}%（已按本机 Token 暂修正）`,
         tokenCorrNote: p => `已按本机 Token 修正预扣错位 ${p}%`,
+        covPartialNote: s => `监控自 ${s} 起覆盖（分账按同区间对齐）`,
+        liveOverlayNote: (n, p) => `已实时归入 ${n} 个进行中/待入账并发会话 (-${p}%)`,
+        uncalOverlayNote: tok => `另有 ${tok} 待校准 Token 暂不计入 %（可到设置页选 Ultra 预设）`,
         gemWeekTitle: 'Gemini 这周',
         cgWeekTitle: 'Claude/GPT 这周',
         pillIdle: '我没用电脑时',
@@ -1160,6 +1164,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         recNote: '"Mine" is derived from local token usage; remaining pool deductions count as external / sleep.',
         pendingPreresNote: p => `Includes ~${p}% pending pre-reservation (adjusted via local tokens)`,
         tokenCorrNote: p => `Adjusted ${p}% pre-reservation shift via local tokens`,
+        covPartialNote: s => `Monitor coverage starts ${s} (reconciled over same span)`,
+        liveOverlayNote: (n, p) => `Includes ${n} in-flight/unsynced local session(s) (-${p}%)`,
+        uncalOverlayNote: tok => `${tok} uncalibrated tokens excluded from % (check rate preset in Settings)`,
         gemWeekTitle: 'Gemini Weekly',
         cgWeekTitle: 'Claude/GPT Weekly',
         pillIdle: 'While idle',
@@ -1643,7 +1650,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           let splitHint = `<span>${esc(p.cadence === '5h' ? t.rolling5h : t.weeklyPool)}</span>`;
           const wkRec = k === 'gemini_weekly' ? gemRec : (k === 'claude_gpt_weekly' ? cgRec : null);
           if (wkRec) {
-            const baseTot = Number(wkRec.pendingPreReservation || 0) > 0.05 ? Number(wkRec.poolTotal || 0) : used;
+            const useMonTot = Number(wkRec.pendingPreReservation || 0) > 0.05 || Boolean(recWk.coveragePartial);
+            const baseTot = useMonTot ? Number(wkRec.poolTotal || 0) : used;
             const loc = Math.min(baseTot, Number(wkRec.localEst || 0));
             const ext = Math.max(0, baseTot - loc);
             splitHint = `<span>${esc(t.poolSplitHint(fmtSpend(loc, 1), fmtSpend(ext, 1)))}</span>`;
@@ -1673,12 +1681,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('weekSinceTag').textContent =
         recWk.geminiSince ? t.weekSince(recWk.geminiSince.slice(5, 16)) : '';
 
-      const renderRecBlock = (title, rec, liveUsedFallback, hasFb) => {
+      const renderRecBlock = (title, rec, liveUsedFallback, hasFb, isPartial) => {
         const pendingPreres = Number(rec.pendingPreReservation || 0);
-        const tot = pendingPreres > 0.05
+        const useMonSpan = (pendingPreres > 0.05) || Boolean(isPartial);
+        const tot = useMonSpan
           ? Number(rec.poolTotal || 0)
           : Math.max(Number(rec.poolTotal || 0), Number(liveUsedFallback || 0));
-        const rem = Math.max(0, 100 - tot);
+        const remBase = (isPartial && liveUsedFallback !== undefined && liveUsedFallback !== null)
+          ? Number(liveUsedFallback)
+          : tot;
+        const rem = Math.max(0, 100 - remBase);
         const loc = Number(rec.localEst || 0);
         const off = Number(rec.monOffline || 0);
         const extTotal = Math.max(0, tot - loc);
@@ -1714,7 +1726,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         `;
       };
 
+      const liveOv = d.liveOverlay || {};
       const recNotes = [t.recNote];
+      if (recWk.coveragePartial && recWk.coverageSinceIso) {
+        recNotes.push(t.covPartialNote(recWk.coverageSinceIso.slice(5, 16)));
+      }
+      if (Number(liveOv.estGw || 0) >= 0.001) {
+        recNotes.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, Number(liveOv.estGw).toFixed(2)));
+      } else if (Number(liveOv.activeHooks || 0) > 0 && Number(liveOv.uncalibratedTok || 0) > 0) {
+        recNotes.push(t.uncalOverlayNote(fmtTok(liveOv.uncalibratedTok)));
+      } else if (Number(liveOv.uncalibratedTok || 0) > 1000000) {
+        recNotes.push(t.uncalOverlayNote(fmtTok(liveOv.uncalibratedTok)));
+      }
       if (Number(gemRec.tokenCorrectedGw || 0) > 0.01) {
         recNotes.push(t.tokenCorrNote(Number(gemRec.tokenCorrectedGw).toFixed(2)));
       }
@@ -1722,8 +1745,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         recNotes.push(t.pendingPreresNote(Number(gemRec.pendingPreReservation).toFixed(2)));
       }
       document.getElementById('reconcileCard').innerHTML =
-        renderRecBlock(t.gemWeekTitle, gemRec, (pools.gemini_weekly || {}).used, recWk.hasFallbackEst) +
-        renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false) +
+        renderRecBlock(t.gemWeekTitle, gemRec, (pools.gemini_weekly || {}).used, recWk.hasFallbackEst, recWk.coveragePartial) +
+        renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false, recWk.coveragePartial) +
         `<div class="rec-note">${esc(recNotes.join(' · '))}</div>`;
 
       renderBurstsFeed(d);
@@ -2162,7 +2185,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function renderMonitor(d) {
       const t = T();
       const m = d.monitor || {};
+      const liveOv = d.liveOverlay || {};
       document.getElementById('chgMeta').textContent = t.filteredNoise(m.rollbackCountWin || 0);
+      const hintEl = document.getElementById('barOverlayHint');
+      if (hintEl) {
+        const parts = [];
+        if (Number(liveOv.estGw || 0) >= 0.001) {
+          parts.push(t.liveOverlayNote(liveOv.turns || liveOv.activeHooks || 0, Number(liveOv.estGw).toFixed(2)));
+        }
+        if (Number(liveOv.uncalibratedTok || 0) > 1000000) {
+          parts.push(t.uncalOverlayNote(fmtTok(liveOv.uncalibratedTok)));
+        }
+        if (parts.length) {
+          hintEl.textContent = parts.join(' · ');
+          hintEl.style.display = 'block';
+        } else {
+          hintEl.style.display = 'none';
+        }
+      }
       renderLineChart(m.series || []);
       renderBarChart(m.buckets || []);
       renderChangesTable(d);

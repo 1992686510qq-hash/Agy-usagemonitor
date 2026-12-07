@@ -389,17 +389,20 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
 
     joint_segs = []
     cur_seg = []
-    cur_key = None
     for idx in range(n_rows):
         if idx in g5_map and idx in gw_map:
-            key = (g5_map[idx][0], gw_map[idx][0])
-            if key != cur_key:
-                if cur_seg:
-                    joint_segs.append(cur_seg)
+            if not cur_seg:
                 cur_seg = [idx]
-                cur_key = key
             else:
-                cur_seg.append(idx)
+                prev_idx = cur_seg[-1]
+                same_gw = gw_map[idx][0] == gw_map[prev_idx][0]
+                same_g5 = g5_map[idx][0] == g5_map[prev_idx][0]
+                gap_sec = float(gw_map[idx][3]) - float(gw_map[prev_idx][3])
+                if same_gw and (same_g5 or gap_sec <= 300.0):
+                    cur_seg.append(idx)
+                else:
+                    joint_segs.append(cur_seg)
+                    cur_seg = [idx]
     if cur_seg:
         joint_segs.append(cur_seg)
 
@@ -410,10 +413,13 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
         g5_arr = [g5_map[idx][2] for idx in seg_idxs]
         gw_arr = [gw_map[idx][2] for idx in seg_idxs]
         ts_arr = [gw_map[idx][3] for idx in seg_idxs]
+        g5_win_arr = [g5_map[idx][0] for idx in seg_idxs]
         is_idle_arr = [_is_row_pure_idle(ok_rows[idx]) for idx in seg_idxs]
 
         # Pass 1.5a: erase 1-tick exact replica bounce where both g5 & gw return
         for i in range(1, m - 1):
+            if not (g5_win_arr[i - 1] == g5_win_arr[i] == g5_win_arr[i + 1]):
+                continue
             if abs(gw_arr[i + 1] - gw_arr[i - 1]) < 1e-4 and abs(g5_arr[i + 1] - g5_arr[i - 1]) < 1e-4:
                 if abs(gw_arr[i] - gw_arr[i - 1]) > 0.01 or abs(g5_arr[i] - g5_arr[i - 1]) > 0.01:
                     gw_arr[i] = gw_arr[i - 1]
@@ -434,15 +440,23 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
         # Pass 1.5b: invariant open/close pairing
         open_slots = []
         for i in range(1, m):
-            dg5 = g5_arr[i] - g5_arr[i - 1]
+            is_g5_reset = g5_win_arr[i] != g5_win_arr[i - 1]
             dgw = gw_arr[i] - gw_arr[i - 1]
-            dinv = dgw - ratio * dg5
+            if is_g5_reset:
+                dg5 = g5_arr[i]
+                dinv = dgw - ratio * dg5
+                is_open = (0.01 < dinv <= 2.5 and dgw >= 0.70 and dg5 >= 0.90)
+            else:
+                dg5 = g5_arr[i] - g5_arr[i - 1]
+                dinv = dgw - ratio * dg5
+                is_open = (0.01 < dinv <= 2.5 and dgw > 0.05 and dg5 > -0.05)
 
-            if 0.01 < dinv <= 2.5 and dgw > 0.05 and dg5 > -0.05:
+            if is_open:
                 open_slots.append(
                     {
                         "pos": i,
                         "ts": ts_arr[i],
+                        "g5_win": g5_win_arr[i],
                         "dinv": dinv,
                         "dgw": dgw,
                         "dg5": dg5,
@@ -452,7 +466,7 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
                 )
             elif -2.5 <= dinv < -0.005 and dgw < -0.005:
                 ref_gw = -dgw
-                ref_g5 = max(0.0, -dg5)
+                ref_g5 = 0.0 if is_g5_reset else max(0.0, -dg5)
                 best = None
 
                 # Priority 1a: LIFO within 30m, exact transient gw return
@@ -488,7 +502,7 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
                             best = s
                             break
 
-                # Priority 2: FIFO within 6h, TTL expiration
+                # Priority 2: FIFO within 6h, TTL expiration (supports online cross-g5 settlement)
                 if best is None:
                     for s in open_slots:
                         if s["matched"]:
@@ -496,11 +510,29 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
                         dt = ts_arr[i] - s["ts"]
                         if dt <= 0.0 or dt > 6.0 * 3600.0:
                             continue
-                        if not (
-                            abs(s["dinv"] + dinv) <= 0.006
+                        cross_g5 = s["g5_win"] != g5_win_arr[i]
+                        dsum = s["dinv"] + dinv
+                        is_q_mult = abs((dsum / ratio) - round(dsum / ratio)) <= 0.03
+                        exact_cancel = (
+                            abs(dsum) <= 0.006
                             and ref_gw <= s["dgw"] + 0.01
                             and ref_g5 <= max(0.0, s["dg5"]) + 0.02
-                        ):
+                        )
+                        cross_unit_cancel = (
+                            cross_g5
+                            and is_q_mult
+                            and ref_g5 <= max(0.0, s["dg5"]) + 0.02
+                            and (
+                                abs(s["dgw"] - ref_gw) <= 0.005
+                                or (
+                                    round(ref_gw) >= 1
+                                    and abs(ref_gw - round(ref_gw)) <= 0.02
+                                    and ref_gw <= s["dgw"] + 0.01
+                                    and abs(dsum + ratio * round(ref_gw)) <= 0.02
+                                )
+                            )
+                        )
+                        if not (exact_cancel or cross_unit_cancel):
                             continue
                         # Idle-teleport guard: leave pure pre-turn idle spikes whose
                         # close drops below gw[open] across an active tick to Pass 2/3.
@@ -525,7 +557,8 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
                         paired_flags[seg_idxs[o_pos]] = True
                         for k in range(o_pos, i):
                             gw_arr[k] = round(gw_arr[k] - ref_gw, 6)
-                            g5_arr[k] = round(max(0.0, g5_arr[k] - ref_g5), 6)
+                            if g5_win_arr[k] == g5_win_arr[i]:
+                                g5_arr[k] = round(max(0.0, g5_arr[k] - ref_g5), 6)
                     else:
                         unmatched_refund_gw[seg_idxs[i]] = round(ref_gw, 6)
                 else:

@@ -15,7 +15,7 @@ import time
 import unittest
 import zipfile
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -1747,6 +1747,223 @@ class AgyUsageMonitorTests(unittest.TestCase):
             with redirect_stdout(buf2):
                 self.agy_usage.main()
             self.assertIn("未检测到", buf2.getvalue())
+
+    def test_live_unrecorded_overlay_and_partial_monitor_coverage(self):
+        now_dt = datetime.now()
+        base_dt = now_dt.replace(minute=0, second=10, microsecond=0)
+        if (now_dt - base_dt).total_seconds() < 300.0:
+            base_dt = base_dt - timedelta(hours=1)
+        base_ts = base_dt.timestamp()
+        t_early = base_ts - 7200.0
+        gw_reset_iso = (now_dt + timedelta(days=5)).astimezone().isoformat(timespec="seconds")
+        g5_reset_iso = (now_dt + timedelta(hours=3)).astimezone().isoformat(timespec="seconds")
+
+        mon_rows = [
+            {
+                "ts": base_ts,
+                "iso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 1.0,
+                "localActive": 1,
+                "changed": False,
+                "g5": 4.0, "gw": 10.0, "c5": 0.0, "cw": 0.0,
+                "events": [],
+                "resets": {"g5": g5_reset_iso, "gw": gw_reset_iso, "c5": "", "cw": ""},
+            },
+            {
+                "ts": base_ts + 120.0,
+                "iso": datetime.fromtimestamp(base_ts + 120.0).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 0.0,
+                "localActive": 3,
+                "changed": True,
+                "g5": 6.0, "gw": 10.5, "c5": 0.0, "cw": 0.0,
+                "dg5": 2.0, "dgw": 0.5, "dc5": 0.0, "dcw": 0.0,
+                "events": [],
+                "resets": {"g5": g5_reset_iso, "gw": gw_reset_iso, "c5": "", "cw": ""},
+            },
+        ]
+        with open(self.paths.MONITOR_LOG, "w", encoding="utf-8") as f:
+            for mr in mon_rows:
+                f.write(json.dumps(mr) + "\n")
+
+        pre_turn = {
+            "ts": t_early + 20.0,
+            "startTs": t_early,
+            "startIso": datetime.fromtimestamp(t_early).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(t_early + 20.0).astimezone().isoformat(timespec="seconds"),
+            "conversationId": "pre00001",
+            "workspace": "TestProj",
+            "model": "gemini-4-neon-xhigh",
+            "status": "ok",
+            "invocations": 1,
+            "tokens": {"input": 400000, "cacheRead": 0, "output": 0, "total": 400000, "billedSteps": 1},
+            "tokenSteps": [{"step": 0, "model": "gemini-4-neon-xhigh", "in": 400000, "cache": 0, "out": 0}],
+            "pools": {
+                "gemini_5h": {"start": 0.0, "end": 0.8, "delta": 0.8, "reset": False, "resetsAt": g5_reset_iso},
+                "gemini_weekly": {"start": 1.0, "end": 1.2, "delta": 0.2, "reset": False, "resetsAt": gw_reset_iso},
+            },
+        }
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            f.write(json.dumps(pre_turn) + "\n")
+
+        live_cid = "live9999-aaaa-4bbb-8ccc-ddddeeeeffff"
+        brain_tmp = os.path.join(self.tmp.name, "brain")
+        live_dir = os.path.join(brain_tmp, live_cid, ".system_generated", "logs")
+        os.makedirs(live_dir, exist_ok=True)
+        tp = os.path.join(live_dir, "transcript.jsonl")
+        live_step_ts = base_ts + 90.0
+        step_at = datetime.fromtimestamp(live_step_ts).astimezone().isoformat(timespec="seconds")
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": step_at,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 1000000,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+            }) + "\n")
+
+        with open(self.paths.LEDGER_PATH, "rb") as f:
+            ledger_before = f.read()
+        with mock.patch.object(self.agy_usage, "BRAIN_DIR", brain_tmp):
+            self.dashboard_data._clear_caches()
+            payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+
+        with open(self.paths.LEDGER_PATH, "rb") as f:
+            self.assertEqual(f.read(), ledger_before)
+        neon_m = next(m for m in payload["models"] if m["model"] == "gemini-4-neon-xhigh")
+        self.assertAlmostEqual(neon_m["rateWeekly"], 0.5, places=4)
+
+        rec_wk = payload["reconciliation"]["week"]
+        self.assertTrue(rec_wk["coveragePartial"])
+        gem_wk = rec_wk["gemini"]
+        self.assertAlmostEqual(gem_wk["poolTotal"], 0.5, places=4)
+        self.assertAlmostEqual(gem_wk["localEst"], 0.5, places=4)
+        self.assertAlmostEqual(gem_wk["externalTotal"], 0.0, places=4)
+
+        hr_key = datetime.fromtimestamp(live_step_ts).strftime("%Y-%m-%d %H")
+        b_match = next(b for b in payload["monitor"]["buckets"] if b["key"] == hr_key)
+        self.assertAlmostEqual(b_match["gwLocal"], 0.5, places=4)
+        self.assertAlmostEqual(b_match["gwExtOnline"], 0.0, places=4)
+        self.assertEqual(payload["liveOverlay"]["steps"], 1)
+        self.assertAlmostEqual(payload["liveOverlay"]["estGw"], 0.5, places=4)
+
+        # Rollback scenario: same step_index=5 with distinct created_at must still show separately,
+        # and settling step 5 with matching (step, at) must produce zero double-counting.
+        settled_turn = {
+            "ts": live_step_ts + 5.0,
+            "startTs": live_step_ts - 5.0,
+            "startIso": datetime.fromtimestamp(live_step_ts - 5.0).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(live_step_ts + 5.0).astimezone().isoformat(timespec="seconds"),
+            "conversationId": live_cid[:8],
+            "conversationUuid": live_cid,
+            "workspace": "TestProj",
+            "model": "gemini-4-neon-xhigh",
+            "status": "ok",
+            "invocations": 1,
+            "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "total": 1000000, "billedSteps": 1},
+            "tokenSteps": [{"step": 5, "at": step_at, "model": "gemini-4-neon-xhigh", "in": 1000000, "cache": 0, "out": 0}],
+            "pools": {
+                "gemini_5h": {"start": 4.0, "end": 6.0, "delta": 2.0, "reset": False, "resetsAt": g5_reset_iso},
+                "gemini_weekly": {"start": 10.0, "end": 10.5, "delta": 0.5, "reset": False, "resetsAt": gw_reset_iso},
+            },
+        }
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(settled_turn) + "\n")
+
+        with mock.patch.object(self.agy_usage, "BRAIN_DIR", brain_tmp):
+            self.dashboard_data._clear_caches()
+            payload2 = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
+        self.assertEqual(payload2["liveOverlay"]["steps"], 0)
+        self.assertAlmostEqual(payload2["reconciliation"]["week"]["gemini"]["localEst"], 0.5, places=4)
+        self.assertAlmostEqual(payload2["reconciliation"]["week"]["gemini"]["externalTotal"], 0.0, places=4)
+        self.assertIn("recWk.coveragePartial", self.dashboard_ui.DASHBOARD_HTML)
+        self.assertIn("useMonSpan", self.dashboard_ui.DASHBOARD_HTML)
+
+    def test_prereservation_continuity_across_5h_reset_and_offline_guard(self):
+        base_ts = 1795850000.0
+        r5_old = "2099-01-01T10:00:00Z"
+        r5_new = "2099-01-01T15:00:00Z"
+        rw = "2099-01-07T07:00:00Z"
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        def _row(dt_sec, g5, gw, r5, ev=None, act=1, idle=5.0):
+            return {
+                "ts": base_ts + dt_sec,
+                "iso": _iso(base_ts + dt_sec),
+                "ok": True,
+                "idleSec": idle,
+                "localActive": act,
+                "g5": g5,
+                "gw": gw,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": list(ev or []),
+                "resets": {"g5": r5, "gw": rw, "c5": "", "cw": ""},
+            }
+
+        since_dt = datetime.fromtimestamp(base_ts - 60.0)
+
+        # 1. Unsettled pre-reservation + partial rollback crossing an online reset:g5 must NOT leak to external
+        rows_pending = [
+            _row(0.0, 2.0, 10.00, r5_old),
+            _row(60.0, 3.0, 11.00, r5_old),
+            _row(120.0, 3.0, 10.75, r5_old, ev=["rollback:gw(-0.2500%)"]),
+            _row(180.0, 0.0, 10.75, r5_new, ev=["reset:g5"]),
+            _row(240.0, 0.0, 10.75, r5_new),
+        ]
+        rec_p = self.agy_usage.reconcile_shared_pools(
+            [], rows_pending, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertGreater(rec_p["pendingPreReservation"], 0.7)
+        self.assertAlmostEqual(rec_p["externalTotal"], 0.0, places=3)
+
+        # 2. Genuine external 4:1 spend after online reset:g5 alongside pending pre-reservation is preserved
+        rows_with_ext = [
+            _row(0.0, 2.0, 10.00, r5_old),
+            _row(60.0, 3.0, 11.00, r5_old),
+            _row(120.0, 0.0, 11.00, r5_new, ev=["reset:g5"]),
+            _row(180.0, 2.0, 11.50, r5_new, act=0, idle=300.0),
+            _row(240.0, 2.0, 11.50, r5_new, act=0, idle=360.0),
+        ]
+        rec_e = self.agy_usage.reconcile_shared_pools(
+            [], rows_with_ext, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertAlmostEqual(rec_e["pendingPreReservation"], 1.0, places=3)
+        self.assertAlmostEqual(rec_e["externalTotal"], 0.50, delta=0.05)
+
+        # 3. Offline sleep gap (>300s) across reset:g5 must break continuity and keep external spend intact
+        rows_offline = [
+            _row(0.0, 2.0, 10.00, r5_old, act=0, idle=200.0),
+            _row(60.0, 2.0, 10.00, r5_old, act=0, idle=260.0),
+            _row(1860.0, 0.0, 11.20, r5_new, ev=["reset:g5"], act=0, idle=1800.0),
+            _row(1920.0, 0.0, 11.20, r5_new, act=0, idle=1860.0),
+        ]
+        rec_off = self.agy_usage.reconcile_shared_pools(
+            [], rows_offline, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertAlmostEqual(rec_off["pendingPreReservation"], 0.0, places=4)
+        self.assertAlmostEqual(rec_off["externalTotal"], 1.20, places=3)
+
+        # 4. Pass 1.5 pairs +1.0% open before online reset:g5 with exact -1.0% TTL refund after reset:g5
+        rows_pair = [
+            _row(0.0, 0.0, 10.00, r5_old),
+            _row(60.0, 1.80, 11.20, r5_old),
+            _row(120.0, 0.0, 11.20, r5_new, ev=["reset:g5"]),
+            _row(180.0, 0.40, 11.30, r5_new),
+            _row(240.0, 0.40, 10.30, r5_new, ev=["rollback:gw(-1.0000%)"]),
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(rows_pair, five_h_to_weekly=0.25)
+        self.assertTrue(tl[1]["preres_paired"])
+        self.assertAlmostEqual(tl[1]["dgw"], 0.20, places=4)
+        self.assertAlmostEqual(tl[1]["g5"], 1.80, places=4)
+        self.assertAlmostEqual(tl[3]["dgw"], 0.10, places=4)
+        self.assertAlmostEqual(tl[4]["gw"], 10.30, places=4)
+        self.assertAlmostEqual(tl[4]["dgw"], 0.0, places=4)
 
 
 if __name__ == "__main__":
