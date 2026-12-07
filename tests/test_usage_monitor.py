@@ -660,14 +660,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.4")
+        self.assertEqual(payload["diagnostics"]["version"], "0.3.0")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.2.4", res["content"])
+            self.assertIn("0.3.0", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -728,9 +728,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.2.4/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.2.4/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.2.4/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.3.0/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.3.0/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.3.0/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1310,7 +1310,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.2.4")
+        self.assertEqual(payload["diagnostics"]["version"], "0.3.0")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")

@@ -67,8 +67,10 @@ Or double-click `install.bat`.
    - Filtered **Deduction Log** (denoised rollbacks excluded).
 3. **My Usage**:
    - Calibrated per-model burn rates (`%/1M EqIn`), cache hit rates, and recent 25 conversation groups (collapsing subagent bursts cleanly).
-4. **Settings & Diagnostics**:
-   - Toggle conversation Hook `ON/OFF`, backfill missing historical tokens/per-step models, choose an optional cold-start rate preset (`Off` / `Ultra 5x` / `Ultra 20x`), copy or download an in-memory `.txt` summary (zero automatic disk report exports), switch `Auto / 简体中文 / English`, and inspect runtime diagnostics.
+4. **Sessions**:
+   - Read-only session & subagent tree telemetry by project and time window (`Today` / `24h` / `Week` / `7d` / `All`), showing per-model breakdown, context health, tool attribution, and top costliest steps (CLI: `agy-usage --sessions`, `agy-usage --session ID`).
+5. **Settings & Diagnostics**:
+   - Toggle conversation Hook `ON/OFF`, backfill missing historical tokens/per-step models (or repair legacy Windows GBK workspace names via `agy-usage --repair-mojibake`), choose an optional cold-start rate preset (`Off` / `Ultra 5x` / `Ultra 20x`), copy or download an in-memory `.txt` summary (zero automatic disk report exports), switch `Auto / 简体中文 / English`, and inspect runtime diagnostics.
 
 ---
 

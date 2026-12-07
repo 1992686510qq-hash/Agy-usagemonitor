@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.0 (2026-12-07)
+
+### Added
+- **Read-Only Session & Subagent Tree Telemetry (`src/session_telemetry.py`, `src/paths.py`, `src/sidecar_daemon.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`, `src/agy_usage.py`)** *(PR #3 by `@1992686510qq-hash`)*:
+  - Added read-only session & subagent tree telemetry engine parsing local transcripts, `conversation_summaries.db` (read-only), `.pbtxt` annotations, and project configs to reconstruct parent-child agent trees (`tree_quota`, subagent share %, context health, per-model/per-tool attribution, top costliest steps) with mtime-invalidated disk caching (`session_telemetry_cache.json`).
+  - Added `/api/sessions` and `/api/session_detail` Sidecar routes (plus `perform_action` hot-reload fallbacks), the **Sessions** (`会话透视`) Web UI tab with bilingual i18n, and CLI flags `--sessions`, `--session`, `--window`, `--days`, `--project`, `--top`, and `--show-orphans`.
+  - Hardened post-merge for `v0.3.0`: `(step_index, created_at)` rollback deduplication preserving append order, `CACHE_VERSION = 2` corrupt-cache rebuild, child `rateQuality` propagation when a parent has 0 self steps, recursive project filtering, empty `days` parameter handling, and stale-detail response guards in the UI.
+- **Shared L1 Runtime Calibration Cache (`src/agy_usage.py`, `src/dashboard_data.py`, `src/session_telemetry.py`)**:
+  - Unified `monitor.jsonl` loading, 3-pass timeline denoising, annotated `ledger.jsonl` loading, and full model-rate calibration behind a thread-safe `(realpath, mtime_ns, size, ino)` L1 cache shared by both `dashboard_data` and `session_telemetry`, plus SQLite DB+WAL metadata caching.
+
+### Improved & Fixed
+- **Quota Reconciliation & Cross-5h-Reset Denoiser Accuracy (`src/agy_monitor.py`, `src/agy_usage.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`, `src/sidecar_daemon.py`)** *(PR #2 by `@1992686510qq-hash`)*:
+  - Aligned Day-1 partial monitor coverage (`coveragePartial` + `covPartialNote` UI hint) with a sleep-safe global-first-tick check and independent `claudeGptCoveragePartial` tracking so overnight sleep/wake no longer triggers false truncation.
+  - Added read-only `collect_live_unrecorded_turns()` in-flight session overlay (supporting both Gemini and Claude/GPT hints) and shortened Sidecar `TRANSCRIPT_SYNC_INTERVAL_SEC` from `600s` to `120s`.
+  - Updated denoiser Pass 1.5 and Rule B to preserve pre-reservation continuity across online 5h pool resets while keeping the `>300s` offline sleep guard intact.
+- **Windows Compatibility, UTF-8 Hook Stdio & Mojibake Repair (`src/common.py`, `src/hook.py`, `src/agy_usage.py`, `scripts/manage.py`)** *(PR #1 by `@1992686510qq-hash`)*:
+  - Added cross-platform `file_lock` (`msvcrt.locking` on Windows / `fcntl.flock` on POSIX), unique temp files with Win32 `PermissionError` retry in `atomic_write_text()`, Windows Uninstall registry version fallback, and `manage.py --add-to-path`.
+  - Widened CLI model table columns cleanly up to 36 display columns, forced UTF-8 hook `stdin`/`stdout`, and added lossless `agy-usage --repair-mojibake` ledger repair with automatic backup.
+
 ## v0.2.4 (2026-12-06)
 
 ### Fixed
