@@ -13,16 +13,11 @@ import sys
 import time
 from datetime import datetime
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
 SRC_DIR = os.path.dirname(os.path.realpath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from common import detect_antigravity_app_version, fetch_quota_best, parse_iso_epoch
+from common import detect_antigravity_app_version, fetch_quota_best, file_lock, parse_iso_epoch
 from paths import ACTIVE_DIR, BRAIN_DIR, DATA_DIR, LEDGER_PATH
 
 # Turns longer than 15 minutes with >5 min avg step likely involved sleep / hibernate
@@ -469,24 +464,18 @@ def handle_stop(payload):
         entry["preReservationSuspected"] = True
 
     os.makedirs(DATA_DIR, exist_ok=True)
-    lock_fd = None
-    try:
-        if fcntl is not None:
-            lock_fd = open(LEDGER_PATH + ".lock", "a+", encoding="utf-8")
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+    with file_lock(LEDGER_PATH + ".lock", timeout_sec=5.0):
         with open(LEDGER_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    finally:
-        if lock_fd is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                lock_fd.close()
-            except Exception:
-                pass
 
 
 def main():
+    for _stream in (sys.stdin, sys.stdout):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     event_name = ""
     try:
         raw = sys.stdin.read()

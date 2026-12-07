@@ -4,14 +4,17 @@
 
 import hashlib
 import importlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from datetime import datetime
 from unittest import mock
 
@@ -1579,6 +1582,171 @@ class AgyUsageMonitorTests(unittest.TestCase):
             ledger_path=self.paths.LEDGER_PATH, brain_dir=brain_tmp, active_dir=self.paths.ACTIVE_DIR, min_age_sec=90.0
         )
         self.assertEqual(res_again["addedTurns"], 0)
+
+    def test_file_lock_cross_thread_exclusion(self):
+        lock_path = os.path.join(self.data_dir, "concurrent.lock")
+        target_path = os.path.join(self.data_dir, "concurrent.jsonl")
+        errors = []
+
+        def worker(tid):
+            try:
+                for step in range(25):
+                    with self.common.file_lock(lock_path, timeout_sec=5.0):
+                        with open(target_path, "a", encoding="utf-8") as f:
+                            f.write(json.dumps({"tid": tid, "step": step}) + "\n")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        with open(target_path, "r", encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows), 150)
+
+    def test_atomic_write_retries_transient_permission_error_and_unique_tmp(self):
+        target = os.path.join(self.data_dir, "atomic.json")
+        if os.name == "nt":
+            orig_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError("transient Win32 lock")
+                return orig_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=flaky_replace):
+                self.common.atomic_write_text(target, '{"ok": true}\n')
+
+            self.assertEqual(calls["n"], 3)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"ok": true}\n')
+
+        errors = []
+
+        def writer(tid):
+            try:
+                for i in range(10):
+                    self.common.atomic_write_text(target, json.dumps({"tid": tid, "i": i}))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        leftover = [n for n in os.listdir(self.data_dir) if ".tmp." in n]
+        self.assertEqual(leftover, [])
+
+    def test_detect_windows_registry_app_version_fallback(self):
+        self.common._APP_VER_CACHE["ts"] = 0.0
+        self.common._APP_VER_CACHE["info"] = None
+        if os.name == "nt":
+            with mock.patch.object(self.common, "_antigravity_main_log_candidates", return_value=[]):
+                with mock.patch.object(self.common, "_detect_windows_registry_app_version", return_value="2.38.0"):
+                    info = self.common.detect_antigravity_app_version()
+            self.assertEqual(info["version"], "2.38.0")
+        else:
+            self.assertEqual(self.common._detect_windows_registry_app_version(), "")
+
+    def test_print_model_table_preserves_long_tiered_model_names(self):
+        now_ts = time.time()
+        rows = [
+            {
+                "ts": now_ts,
+                "startTs": now_ts - 10.0,
+                "status": "ok",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "tokens": {"input": 1000, "cacheRead": 5000, "output": 200},
+                "tokenSteps": [
+                    {"step": 1, "model": "gemini-4-hydrogen-tiered-high", "in": 1000, "cache": 5000, "out": 200}
+                ],
+            },
+            {
+                "ts": now_ts + 5.0,
+                "startTs": now_ts,
+                "status": "ok",
+                "model": "gemini-4-hydrogen-tiered-xhigh",
+                "tokens": {"input": 2000, "cacheRead": 8000, "output": 400},
+                "tokenSteps": [
+                    {"step": 2, "model": "gemini-4-hydrogen-tiered-xhigh", "in": 2000, "cache": 8000, "out": 400}
+                ],
+            },
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.agy_usage.print_model_table(rows, {}, {})
+        out = buf.getvalue()
+        self.assertIn("gemini-4-hydrogen-tiered-high", out)
+        self.assertIn("gemini-4-hydrogen-tiered-xhigh", out)
+
+    def test_repair_mojibake_and_hook_utf8_stdin(self):
+        self.assertEqual(self.common.repair_mojibake_text("鎴戠殑椤圭洰"), "我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("绀轰緥宸ョ▼"), "示例工程")
+        self.assertEqual(self.common.repair_mojibake_text("c:\\Users\\Admin\\Desktop\\鎴戠殑椤圭洰"), "c:\\Users\\Admin\\Desktop\\我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("我的项目"), "我的项目")
+        self.assertEqual(self.common.repair_mojibake_text("normal-proj"), "normal-proj")
+
+        hook_mod = sys.modules["hook"]
+        pre_payload = {
+            "hookEventName": "PreInvocation",
+            "conversationId": "utf8conv-1234",
+            "workspacePaths": ["C:\\Users\\Admin\\Desktop\\我的项目"],
+            "modelName": "gemini-4-hydrogen-high",
+        }
+        raw_bytes = json.dumps(pre_payload, ensure_ascii=False).encode("utf-8")
+        fake_in = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="gbk", errors="replace")
+        fake_out = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_in), mock.patch.object(sys, "stdout", fake_out):
+            with mock.patch.object(hook_mod, "fetch_quota_best", return_value=({"source": "ls_rpc", "pools": {}}, 1)):
+                hook_mod.main()
+
+        active_path = os.path.join(self.paths.ACTIVE_DIR, "utf8conv-1234.json")
+        self.assertTrue(os.path.isfile(active_path))
+        with open(active_path, "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertEqual(rec["workspace"], "我的项目")
+
+    def test_cli_repair_mojibake(self):
+        self._seed_sample_logs()
+        bad_row = {
+            "ts": time.time(),
+            "startTs": time.time() - 5,
+            "startIso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "conversationId": "mojibake1",
+            "workspace": "鎴戠殑椤圭洰",
+            "workspacePath": "c:\\Users\\Admin\\Desktop\\鎴戠殑椤圭洰",
+            "model": "gemini-4-hydrogen-high",
+            "status": "ok",
+            "tokens": {"input": 100, "cacheRead": 0, "output": 10, "total": 110, "billedSteps": 1},
+            "pools": {},
+        }
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(bad_row, ensure_ascii=False) + "\n")
+
+        with mock.patch.object(sys, "argv", ["agy-usage", "--repair-mojibake"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.agy_usage.main()
+            rep_out = buf.getvalue()
+        self.assertIn("鎴戠殑椤圭洰 -> 我的项目", rep_out)
+        baks = [n for n in os.listdir(self.data_dir) if n.startswith("ledger.jsonl.bak.")]
+        self.assertEqual(len(baks), 1)
+
+        with mock.patch.object(sys, "argv", ["agy-usage", "--repair-mojibake"]):
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                self.agy_usage.main()
+            self.assertIn("未检测到", buf2.getvalue())
 
 
 if __name__ == "__main__":

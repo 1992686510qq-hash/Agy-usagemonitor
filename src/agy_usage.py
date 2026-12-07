@@ -18,11 +18,6 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
 SRC_DIR = os.path.dirname(os.path.realpath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
@@ -33,11 +28,13 @@ from common import (
     disp_width,
     ensure_utf8_stdio,
     fetch_quota_best,
+    file_lock,
     is_current_app_version_row,
     pad_l,
     pad_r,
     parse_iso_epoch,
     parse_local_naive,
+    repair_mojibake_text,
     safe_print,
 )
 from paths import (
@@ -342,9 +339,7 @@ def set_hook_enabled(enable, hooks_json_path=HOOKS_JSON_PATH):
         safe_print(f"未在 {hooks_json_path} 中找到 {HOOK_KEY}")
         return
     cfg[HOOK_KEY]["enabled"] = bool(enable)
-    with open(hooks_json_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    atomic_write_text(hooks_json_path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
     state_str = "已启用 (ON)" if enable else "已暂停 (OFF)"
     safe_print(f"全局额度追踪 Hook 状态: {state_str}")
 
@@ -970,12 +965,7 @@ def sync_untracked_transcripts(
 
     lock_path = ledger_path + ".lock"
     os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
-    lock_fd = None
-    try:
-        if fcntl is not None:
-            lock_fd = open(lock_path, "a+", encoding="utf-8")
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-
+    with file_lock(lock_path, timeout_sec=10.0):
         latest_rows = load_entries(ledger_path)
         latest_steps_map, latest_wins_map, _ = _collect_recorded_index(latest_rows)
         final_new = []
@@ -1017,14 +1007,6 @@ def sync_untracked_transcripts(
             "addedSteps": added_steps,
             "scannedFiles": scanned_files,
         }
-    finally:
-        if lock_fd is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                lock_fd.close()
-            except Exception:
-                pass
 
 
 def run_backfill():
@@ -1111,10 +1093,11 @@ def run_backfill():
             unmatched += 1
 
     if updated > 0 or enriched > 0:
-        if os.path.exists(LEDGER_PATH):
-            shutil.copy2(LEDGER_PATH, LEDGER_PATH + ".bak")
-        content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        atomic_write_text(LEDGER_PATH, content)
+        with file_lock(LEDGER_PATH + ".lock", timeout_sec=10.0):
+            if os.path.exists(LEDGER_PATH):
+                shutil.copy2(LEDGER_PATH, LEDGER_PATH + ".bak")
+            content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+            atomic_write_text(LEDGER_PATH, content)
 
     sync_res = sync_untracked_transcripts(
         ledger_path=LEDGER_PATH,
@@ -2234,10 +2217,11 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
     if not by_model:
         return
 
+    model_col_w = min(36, max(24, max(disp_width(m) for m in by_model.keys())))
     ver_note = f" | 缓存命中仅统计 v{cur_ver}" if cur_ver else ""
     print(f"\n=== 模型单价校准与累计消耗 (权重 In:Cache:Out = 1 : 0.05 : 5{ver_note}) ===")
     hdr = (
-        f"{pad_r('模型', 24)} | {pad_l('轮/步', 8)} | {pad_l('未缓存 In', 9)} | "
+        f"{pad_r('模型', model_col_w)} | {pad_l('轮/步', 8)} | {pad_l('未缓存 In', 9)} | "
         f"{pad_l('缓存 Cache (命中率)', 19)} | {pad_l('输出 Out', 8)} | "
         f"{pad_l('单价 / 1M等效', 16)} | {pad_l('本机理论合计', 12)}"
     )
@@ -2296,7 +2280,7 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
 
         ts_str = f"{g['turns']}/{g['steps']}"
         print(
-            f"{pad_r(m[:24], 24)} | {pad_l(ts_str, 8)} | {pad_l(fmt_tok(g['in']), 9)} | "
+            f"{pad_r(m[:model_col_w], model_col_w)} | {pad_l(ts_str, 8)} | {pad_l(fmt_tok(g['in']), 9)} | "
             f"{pad_l(cache_str, 19)} | {pad_l(fmt_tok(g['out']), 8)} | "
             f"{pad_l(rate_str, 16)} | {pad_l(est_gw, 12)}"
         )
@@ -2313,7 +2297,7 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
         all_cache_str = "-"
     all_ts = f"{tot_turns}/{tot_steps}"
     print(
-        f"{pad_r('合计 (账本本机总计)', 24)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
+        f"{pad_r('合计 (账本本机总计)', model_col_w)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
         f"{pad_l(all_cache_str, 19)} | {pad_l(fmt_tok(tot_out), 8)} | "
         f"{pad_l('-', 16)} | {pad_l(f'{tot_gw:11.4f}%', 12)}"
     )
@@ -3106,6 +3090,66 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg):
         print("* 对账修正：" + "；".join(notes) + "。")
 
 
+def repair_ledger_mojibake(ledger_path=LEDGER_PATH):
+    """
+    Losslessly repair UTF-8-as-GBK mojibake in `workspace` / `workspacePath` fields
+    inside `ledger.jsonl`, creating a timestamped backup before atomic rewrite.
+    """
+    if not ledger_path or not os.path.isfile(ledger_path):
+        return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+    changes = {}
+    new_lines = []
+    updated_rows = 0
+
+    with file_lock(ledger_path + ".lock", timeout_sec=10.0):
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+
+        for raw in raw_lines:
+            stripped = raw.rstrip("\r\n")
+            if not stripped.strip():
+                new_lines.append(stripped)
+                continue
+            try:
+                obj = json.loads(stripped)
+            except Exception:
+                new_lines.append(stripped)
+                continue
+            if not isinstance(obj, dict):
+                new_lines.append(stripped)
+                continue
+
+            row_changed = False
+            for field in ("workspace", "workspacePath"):
+                val = obj.get(field)
+                if isinstance(val, str) and val and val != "-":
+                    fixed = repair_mojibake_text(val)
+                    if fixed != val:
+                        obj[field] = fixed
+                        changes[(val, fixed)] = changes.get((val, fixed), 0) + 1
+                        row_changed = True
+            if row_changed:
+                updated_rows += 1
+                new_lines.append(json.dumps(obj, ensure_ascii=False))
+            else:
+                new_lines.append(stripped)
+
+        if updated_rows == 0:
+            return {"updatedRows": 0, "backupPath": None, "changes": {}}
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = f"{ledger_path}.bak.{stamp}"
+        seq = 1
+        while os.path.exists(backup_path):
+            backup_path = f"{ledger_path}.bak.{stamp}.{seq}"
+            seq += 1
+        shutil.copy2(ledger_path, backup_path)
+        atomic_write_text(ledger_path, "\n".join(new_lines) + "\n")
+
+    return {"updatedRows": updated_rows, "backupPath": backup_path, "changes": changes}
+
+
 def print_footer_hint():
     print(
         "\nMore commands: `agy-usage --help`  "
@@ -3127,6 +3171,7 @@ def build_arg_parser():
         "  agy-usage --on / --off        Toggle conversation hook tracking\n"
         "  agy-usage --preset ultra_5x   Set cold-start model rate preset (Ultra 5x/20x only)\n"
         "  agy-usage --backfill          Backfill missing tokens/step models from transcripts\n"
+        "  agy-usage --repair-mojibake   Fix Windows GBK-decoded Chinese workspace names safely\n"
     )
     parser = argparse.ArgumentParser(
         prog="agy-usage",
@@ -3158,6 +3203,11 @@ def build_arg_parser():
     )
     g_maint.add_argument("--status", action="store_true", help="Show hook status and storage paths")
     g_maint.add_argument("--backfill", action="store_true", help="Backfill missing tokens from local transcripts")
+    g_maint.add_argument(
+        "--repair-mojibake",
+        action="store_true",
+        help="Repair Windows GBK-decoded Chinese workspace names in ledger.jsonl (creates backup)",
+    )
     return parser
 
 
@@ -3165,6 +3215,18 @@ def main():
     ensure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    if args.repair_mojibake:
+        res = repair_ledger_mojibake()
+        if res["updatedRows"] == 0:
+            safe_print("账本中未检测到需要修复的中文乱码项目名。")
+        else:
+            safe_print(
+                f"已无损修复 {res['updatedRows']} 条记录中的中文项目名乱码（原文件已备份至: {res['backupPath']}）。"
+            )
+            for (bad, good), cnt in sorted(res["changes"].items(), key=lambda kv: kv[1], reverse=True):
+                safe_print(f"  - {bad} -> {good} ({cnt} 处)")
+        return
 
     if args.monitor_watch or args.monitor or args.monitor_changes:
         import agy_monitor
