@@ -40,6 +40,7 @@ LEDGER_PATH = os.path.join(DATA_DIR, "ledger.jsonl")
 MONITOR_LOG = os.path.join(DATA_DIR, "monitor.jsonl")
 SIDECAR_STATE_PATH = os.path.join(DATA_DIR, "sidecar_runtime.json")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+SESSION_CACHE_PATH = os.path.join(DATA_DIR, "session_telemetry_cache.json")
 
 def _infer_agy_data_root():
     for env_key in ("ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR"):
@@ -58,6 +59,16 @@ def _infer_agy_data_root():
 AGY_DATA_ROOT = _infer_agy_data_root()
 BRAIN_DIR = os.path.expanduser(
     os.environ.get("AGY_BRAIN_DIR") or os.path.join(AGY_DATA_ROOT, "brain")
+)
+CONV_DB_PATH = os.path.expanduser(
+    os.environ.get("AGY_CONV_DB_PATH") or os.path.join(AGY_DATA_ROOT, "conversation_summaries.db")
+)
+ANNOTATIONS_DIR = os.path.expanduser(
+    os.environ.get("AGY_ANNOTATIONS_DIR") or os.path.join(AGY_DATA_ROOT, "annotations")
+)
+PROJECTS_DIR = os.path.expanduser(
+    os.environ.get("AGY_PROJECTS_DIR")
+    or os.path.expanduser(os.path.join("~", ".gemini", "config", "projects"))
 )
 
 _preload_raw = [
