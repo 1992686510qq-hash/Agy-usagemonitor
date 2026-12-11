@@ -202,17 +202,84 @@ class DashboardPolishTests(unittest.TestCase):
         prev_exc = _mk_clean_row(base, gw=0.0, excursion=True)
         # No explicit excursionRecovery flag: inferred from prev_c["excursion"]
         rec_inferred = _mk_clean_row(base + 600, gw=15.0, dgw=3.0, offline_gap=True, gap_sec=600.0)
-        # No explicit rpcGap flag: inferred from offline_gap + not idle + localActive > 0
+        rec_inferred.pop("excursionRecovery", None)
+        # No explicit rpcGap flag (standalone baseline): inferred from offline_gap + not idle + localActive > 0
         rpc_inferred = _mk_clean_row(
             base + 1200, gw=16.0, dgw=1.0, idle=False, offline_gap=True, gap_sec=600.0, local_active=2
         )
-        self.assertTrue(dashboard_data._is_excursion_recovery_row(rec_inferred, prev_exc))
-        self.assertTrue(dashboard_data._is_rpc_gap_row(rpc_inferred))
-        # Genuine sleep (idle=False, localActive=0) must NOT be misclassified as rpcGap
+        rpc_inferred.pop("rpcGap", None)
+        # Explicit rpcGap=False (from PR #5: sleep wake with immediate prompt) must NOT be overridden
+        explicit_sleep_wake = _mk_clean_row(
+            base + 1500,
+            gw=16.5,
+            dgw=0.5,
+            idle=False,
+            offline_gap=True,
+            gap_sec=1800.0,
+            local_active=2,
+            rpc_gap=False,
+        )
+        # Genuine sleep (idle=False, localActive=0, no rpcGap key) must NOT be misclassified as rpcGap
         sleep_row = _mk_clean_row(
             base + 1800, gw=17.0, dgw=1.0, idle=False, offline_gap=True, gap_sec=600.0, local_active=0
         )
+        sleep_row.pop("rpcGap", None)
+        self.assertTrue(dashboard_data._is_excursion_recovery_row(rec_inferred, prev_exc))
+        self.assertTrue(dashboard_data._is_rpc_gap_row(rpc_inferred))
+        self.assertFalse(dashboard_data._is_rpc_gap_row(explicit_sleep_wake))
         self.assertFalse(dashboard_data._is_rpc_gap_row(sleep_row))
+
+        series = dashboard_data._downsample_clean_series(
+            [_mk_clean_row(base + 1440, gw=16.0), explicit_sleep_wake], max_points=320
+        )
+        self.assertTrue(series[-1]["offlineGap"])
+        self.assertFalse(series[-1]["rpcGap"])
+
+    def test_ledger_excursion_rows_excluded_from_models_buckets_and_bursts(self):
+        base = datetime(2026, 6, 10, 14, 0, 0).timestamp()
+        t_ok = base + 60
+        t_exc = base + 120
+        ledger = [
+            {
+                "startIso": datetime.fromtimestamp(t_ok - 10).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(t_ok).astimezone().isoformat(timespec="seconds"),
+                "model": "gemini-3-pro",
+                "invocations": 1,
+                "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0},
+            },
+            {
+                "startIso": datetime.fromtimestamp(t_exc - 10).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(t_exc).astimezone().isoformat(timespec="seconds"),
+                "model": "gemini-3-pro",
+                "invocations": 1,
+                "tokens": {"input": 5_000_000, "cacheRead": 0, "output": 0},
+                "_is_excursion": True,
+            },
+        ]
+        rates = {"gemini-3-pro": 1.0}
+        mrows = dashboard_data._build_model_rows(ledger, rates, {})
+        self.assertEqual(len(mrows), 1)
+        self.assertEqual(mrows[0]["turns"], 1)
+        self.assertAlmostEqual(mrows[0]["estGw"], 1.0, places=3)
+
+        mon_rows = [
+            _mk_clean_row(t_ok - 30, gw=10.0, idle=False, local_active=1),
+            _mk_clean_row(t_ok + 10, gw=13.0, dgw=3.0, idle=False, local_active=1),
+        ]
+        buckets = dashboard_data._build_attribution_buckets(
+            "24h",
+            datetime.fromtimestamp(base + 600),
+            datetime.fromtimestamp(base),
+            ledger,
+            mon_rows,
+            rates,
+            rate_preset="none",
+        )
+        self.assertAlmostEqual(sum(b["gwLocal"] for b in buckets), 1.0, places=3)
+        # External burst excess must be 3.0 - 1.0 = 2.0 (not absorbed by the 5.0% _is_excursion row)
+        bursts = dashboard_data._build_external_bursts(mon_rows, ledger, rates)
+        self.assertEqual(len(bursts), 1)
+        self.assertAlmostEqual(bursts[0]["gwDelta"], 2.0, places=3)
 
     def test_model_rows_share_pct_normalized_per_pool(self):
         rows = [
@@ -294,16 +361,27 @@ class DashboardPolishTests(unittest.TestCase):
 
     def test_downsample_caps_large_active_series_without_stride_floor_bug(self):
         base = datetime(2026, 6, 10, 0, 0, 0).timestamp()
-        # 1,150 active change ticks (> 640 = max_points*2) previously produced stride=1 (zero reduction!)
-        rows = [
-            _mk_clean_row(base + i * 60, gw=10.0 + i * 0.01, dgw=0.01, idle=False, local_active=1)
-            for i in range(1150)
-        ]
+        # 1,270 active change ticks + 31 mandatory offline_gap ticks must stay strictly <= 640
+        rows = []
+        for i in range(1270):
+            is_gap = (i > 0) and (i % 40 == 0)
+            rows.append(
+                _mk_clean_row(
+                    base + i * 60,
+                    gw=10.0 + i * 0.01,
+                    dgw=0.01,
+                    idle=is_gap,
+                    offline_gap=is_gap,
+                    gap_sec=600.0 if is_gap else 60.0,
+                    local_active=0 if is_gap else 1,
+                )
+            )
         series = dashboard_data._downsample_clean_series(rows, max_points=320)
         self.assertLessEqual(len(series), 640)
         self.assertGreater(len(series), 100)
+        self.assertEqual(sum(1 for p in series if p["offlineGap"]), 31)
         self.assertEqual(series[0]["ts"], round(base, 1))
-        self.assertEqual(series[-1]["ts"], round(base + 1149 * 60, 1))
+        self.assertEqual(series[-1]["ts"], round(base + 1269 * 60, 1))
 
     def test_recent_changes_preserves_older_external_and_reset_events(self):
         base = datetime(2026, 6, 10, 0, 0, 0).timestamp()
@@ -434,12 +512,25 @@ class DashboardPolishTests(unittest.TestCase):
             log_dir = os.path.join(brain_dir, cid, ".system_generated", "logs")
             os.makedirs(log_dir, exist_ok=True)
             tp = os.path.join(log_dir, "transcript.jsonl")
-            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            now_dt = datetime.now()
+            now_iso = now_dt.astimezone().isoformat(timespec="seconds")
             step1 = {
-                "type": "assistant",
-                "timestamp": now_iso,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "step_index": 1,
                 "model": "claude-opus-4-6-thinking",
-                "usage": {"input_tokens": 500_000, "cache_read_input_tokens": 0, "output_tokens": 1000},
+                "input_tokens": 500_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+            }
+            step2 = {
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now_dt + timedelta(seconds=1)).astimezone().isoformat(timespec="seconds"),
+                "step_index": 2,
+                "model": "claude-opus-4-6-thinking",
+                "input_tokens": 500_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
             }
             with open(tp, "w", encoding="utf-8") as f:
                 f.write(json.dumps(step1) + "\n")
@@ -447,35 +538,23 @@ class DashboardPolishTests(unittest.TestCase):
             cache_path = os.path.join(td, "sess_cache.json")
             ledger_path = os.path.join(td, "ledger.jsonl")
             mon_path = os.path.join(td, "monitor.jsonl")
+            ledger_row = {
+                "startIso": now_iso,
+                "endIso": now_iso,
+                "conversationUuid": cid,
+                "model": "claude-opus-4-6-thinking",
+                "invocations": 1,
+                "tokens": {"input": 500_000, "cacheRead": 0, "output": 0},
+            }
             with open(ledger_path, "w", encoding="utf-8") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "end": now_iso,
-                            "conversationUuid": cid,
-                            "model": "claude-opus-4-6-thinking",
-                            "invocations": 1,
-                            "tokens": {"input": 500_000, "cacheRead": 0, "output": 1000},
-                        }
-                    )
-                    + "\n"
-                )
+                f.write(json.dumps(ledger_row) + "\n")
             with open(mon_path, "w", encoding="utf-8") as f:
                 f.write("")
 
-            now_dt = datetime.now().astimezone()
             fake_cal = {
                 "now": now_dt,
                 "todayStart": now_dt.replace(hour=0, minute=0, second=0, microsecond=0),
-                "rows": [
-                    {
-                        "end": now_iso,
-                        "conversationUuid": cid,
-                        "model": "claude-opus-4-6-thinking",
-                        "invocations": 1,
-                        "tokens": {"input": 500_000, "cacheRead": 0, "output": 1000},
-                    }
-                ],
+                "rows": [ledger_row],
                 "weeklyRates": {"claude-opus-4-6-thinking": 2.0},
                 "rateSchedules": {},
                 "modelSamples": {"claude-opus-4-6-thinking": 5},
@@ -520,10 +599,57 @@ class DashboardPolishTests(unittest.TestCase):
                     # Appending a step to transcript invalidates via reparsed == 1
                     time.sleep(0.02)
                     with open(tp, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(step1) + "\n")
+                        f.write(json.dumps(step2) + "\n")
                     ov3 = session_telemetry.build_sessions_overview(window="week", limit=20)
                     self.assertEqual(ov3["cacheStats"]["reparsed"], 1)
                     self.assertGreater(eval_spy.call_count, c1)
+                    self.assertAlmostEqual(ov3["reconciliation"]["sessionsCgWeeklyPct"], 2.0, places=3)
+                    self.assertAlmostEqual(ov3["reconciliation"]["diffCw"], 1.0, places=3)
+
+                    # Changing rateSchedules invalidates forest cache
+                    c2 = eval_spy.call_count
+                    fake_cal["rateSchedules"] = {
+                        "claude-opus-4-6-thinking": {
+                            "shiftTs": now_dt.timestamp() - 60.0,
+                            "prevRate": 1.0,
+                            "newRate": 2.0,
+                        }
+                    }
+                    ov4 = session_telemetry.build_sessions_overview(window="week", limit=20)
+                    self.assertTrue(ov4["ok"])
+                    self.assertGreater(eval_spy.call_count, c2)
+
+                    # Midnight rollover on window="today" invalidates forest cache via win_start_sig
+                    ov_td1 = session_telemetry.build_sessions_overview(window="today", limit=20)
+                    self.assertTrue(ov_td1["ok"])
+                    c3 = eval_spy.call_count
+                    fake_cal["todayStart"] = fake_cal["todayStart"] + timedelta(days=1)
+                    ov_td2 = session_telemetry.build_sessions_overview(window="today", limit=20)
+                    self.assertTrue(ov_td2["ok"])
+                    self.assertGreater(eval_spy.call_count, c3)
+
+                    # Deleting projects/annotations dirs clears cached keys and invalidates forest cache
+                    session_telemetry._FOREST_CACHE.clear()
+                    proj_dir = os.path.join(td, "proj")
+                    ann_dir = os.path.join(td, "ann")
+                    os.makedirs(proj_dir, exist_ok=True)
+                    os.makedirs(ann_dir, exist_ok=True)
+                    with open(os.path.join(proj_dir, "p1.json"), "w", encoding="utf-8") as f:
+                        json.dump({"id": "p1", "name": "DemoProj"}, f)
+                    with open(os.path.join(ann_dir, f"{cid}.pbtxt"), "w", encoding="utf-8") as f:
+                        f.write('title: "Renamed Title"\n')
+                    ov_dir1 = session_telemetry.build_sessions_overview(window="week", limit=20)
+                    self.assertTrue(ov_dir1["ok"])
+                    self.assertEqual(ov_dir1["sessions"][0]["title"], "Renamed Title")
+                    c4 = eval_spy.call_count
+                    shutil.rmtree(proj_dir)
+                    shutil.rmtree(ann_dir)
+                    ov_dir2 = session_telemetry.build_sessions_overview(window="week", limit=20)
+                    self.assertTrue(ov_dir2["ok"])
+                    self.assertGreater(eval_spy.call_count, c4)
+                    self.assertNotEqual(ov_dir2["sessions"][0]["title"], "Renamed Title")
+                    self.assertIsNone(session_telemetry._PROJ_CACHE["key"])
+                    self.assertIsNone(session_telemetry._ANN_CACHE["key"])
 
                 session_telemetry.clear_caches()
                 self.assertEqual(len(session_telemetry._FOREST_CACHE), 0)

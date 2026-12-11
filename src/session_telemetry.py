@@ -217,6 +217,9 @@ def _load_projects_map(projects_dir):
     """Read ~/.gemini/config/projects/*.json safely into `project_id -> info`."""
     proj_map = {}
     if not projects_dir or not os.path.isdir(projects_dir):
+        with _PROJ_CACHE_LOCK:
+            _PROJ_CACHE["key"] = None
+            _PROJ_CACHE["data"] = {}
         return proj_map
     sig = _dir_ext_sig(projects_dir, ".json")
     if sig is not None:
@@ -226,6 +229,9 @@ def _load_projects_map(projects_dir):
     try:
         names = sorted(os.listdir(projects_dir))
     except OSError:
+        with _PROJ_CACHE_LOCK:
+            _PROJ_CACHE["key"] = None
+            _PROJ_CACHE["data"] = {}
         return proj_map
     for fname in names:
         if not fname.endswith(".json"):
@@ -272,6 +278,9 @@ def _load_annotations_map(annotations_dir):
     """Read ~/.gemini/antigravity/annotations/*.pbtxt safely."""
     ann_map = {}
     if not annotations_dir or not os.path.isdir(annotations_dir):
+        with _ANN_CACHE_LOCK:
+            _ANN_CACHE["key"] = None
+            _ANN_CACHE["data"] = {}
         return ann_map
     sig = _dir_ext_sig(annotations_dir, ".pbtxt")
     if sig is not None:
@@ -281,6 +290,9 @@ def _load_annotations_map(annotations_dir):
     try:
         names = os.listdir(annotations_dir)
     except OSError:
+        with _ANN_CACHE_LOCK:
+            _ANN_CACHE["key"] = None
+            _ANN_CACHE["data"] = {}
         return ann_map
     for fname in names:
         if not fname.endswith(".pbtxt"):
@@ -1122,8 +1134,7 @@ def _build_forest_and_metrics(
     tools_list = cache_obj["tools"]
     entries = cache_obj["entries"]
 
-    forest_cache_key = None
-    if use_forest_cache and reparsed == 0:
+    def _make_forest_cache_key():
         with _MEM_CACHE_LOCK:
             tr_sig = (_MEM_CACHE_STATE["path"], _MEM_CACHE_STATE["mtime_ns"], _MEM_CACHE_STATE["size"])
         with _DB_META_CACHE_LOCK:
@@ -1133,9 +1144,26 @@ def _build_forest_and_metrics(
         with _ANN_CACHE_LOCK:
             ann_sig = _ANN_CACHE["key"]
         rates_sig = tuple(sorted((k, round(float(v), 6)) for k, v in (cal.get("weeklyRates") or {}).items()))
-        forest_cache_key = (
+        sched_sig = tuple(
+            (
+                k,
+                round(float(v.get("shiftTs") or 0.0), 3),
+                round(float(v.get("prevRate") or 0.0), 6),
+                round(float(v.get("newRate") or 0.0), 6),
+            )
+            for k, v in sorted((cal.get("rateSchedules") or {}).items())
+            if isinstance(v, dict)
+        )
+        if win_start_dt is None:
+            win_start_sig = ""
+        elif win_key in ("today", "week"):
+            win_start_sig = win_start_dt.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            win_start_sig = win_start_dt.strftime("%Y-%m-%d %H:%M")
+        return (
             win_key,
             days,
+            win_start_sig,
             bool(group_orphans),
             os.path.realpath(brain_dir) if brain_dir and os.path.isdir(brain_dir) else "",
             len(all_cids),
@@ -1143,13 +1171,17 @@ def _build_forest_and_metrics(
             cal.get("ratePreset"),
             round(float(cal.get("gemRatio") or 4.0), 4),
             round(float(cal.get("cgRatio") or 4.0), 4),
-            cal["quotaWkStart"].strftime("%Y-%m-%d %H:%M") if cal.get("quotaWkStart") else "",
+            cal["quotaWkStart"].strftime("%Y-%m-%d %H:%M:%S") if cal.get("quotaWkStart") else "",
             rates_sig,
+            sched_sig,
             tr_sig,
             db_sig,
             proj_sig,
             ann_sig,
         )
+
+    if use_forest_cache and reparsed == 0:
+        forest_cache_key = _make_forest_cache_key()
         now_mono = time.monotonic()
         with _FOREST_CACHE_LOCK:
             hit = _FOREST_CACHE.get(forest_cache_key)
@@ -1476,32 +1508,7 @@ def _build_forest_and_metrics(
         },
     }
     if use_forest_cache:
-        with _MEM_CACHE_LOCK:
-            tr_sig_post = (_MEM_CACHE_STATE["path"], _MEM_CACHE_STATE["mtime_ns"], _MEM_CACHE_STATE["size"])
-        with _DB_META_CACHE_LOCK:
-            db_sig_post = _DB_META_CACHE["key"]
-        with _PROJ_CACHE_LOCK:
-            proj_sig_post = _PROJ_CACHE["key"]
-        with _ANN_CACHE_LOCK:
-            ann_sig_post = _ANN_CACHE["key"]
-        rates_sig_post = tuple(sorted((k, round(float(v), 6)) for k, v in (cal.get("weeklyRates") or {}).items()))
-        store_key = (
-            win_key,
-            days,
-            bool(group_orphans),
-            os.path.realpath(brain_dir) if brain_dir and os.path.isdir(brain_dir) else "",
-            len(all_cids),
-            len(rows),
-            cal.get("ratePreset"),
-            round(float(cal.get("gemRatio") or 4.0), 4),
-            round(float(cal.get("cgRatio") or 4.0), 4),
-            cal["quotaWkStart"].strftime("%Y-%m-%d %H:%M") if cal.get("quotaWkStart") else "",
-            rates_sig_post,
-            tr_sig_post,
-            db_sig_post,
-            proj_sig_post,
-            ann_sig_post,
-        )
+        store_key = _make_forest_cache_key()
         with _FOREST_CACHE_LOCK:
             if len(_FOREST_CACHE) >= _FOREST_CACHE_MAX_ENTRIES:
                 oldest_k = min(_FOREST_CACHE.items(), key=lambda kv: kv[1][0])[0]

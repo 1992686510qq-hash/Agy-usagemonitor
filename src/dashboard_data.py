@@ -139,8 +139,8 @@ def _is_excursion_recovery_row(c, prev_c=None):
 
 
 def _is_rpc_gap_row(c):
-    if c.get("rpcGap") or c.get("rpc_gap"):
-        return True
+    if "rpcGap" in c or "rpc_gap" in c:
+        return bool(c.get("rpcGap") or c.get("rpc_gap"))
     orig = c.get("orig_row") if isinstance(c.get("orig_row"), dict) else {}
     local_act = int(c.get("localActive") if c.get("localActive") is not None else (orig.get("localActive") or 0))
     return bool(c.get("offline_gap")) and (not c.get("idle")) and local_act > 0
@@ -174,7 +174,7 @@ def _build_model_rows(
 ):
     by_model = {}
     for r in rows:
-        if r.get("status") == "long_gap":
+        if r.get("status") == "long_gap" or r.get("_is_excursion"):
             continue
         is_cur_ver = is_current_app_version_row(r, app_ver_info)
         r_ts = agy_usage._turn_epoch(r)
@@ -403,19 +403,22 @@ def _downsample_clean_series(clean_rows, max_points=320):
                     idx_set.add(i - 1)
         indices = sorted(idx_set)
         if len(indices) > max_points * 2:
-            stride = max(2, int(math.ceil(len(indices) / float(max_points * 2))))
-            kept_set = set()
-            for pos, orig_i in enumerate(indices):
+            must_keep = {0, n - 1}
+            for orig_i in indices:
                 c = clean_rows[orig_i]
                 exc_edge = (orig_i > 0 and exc_flags[orig_i] != exc_flags[orig_i - 1]) or exc_rec_flags[orig_i]
                 if c["offline_gap"] or any(c["window_resets"].values()) or exc_edge or rpc_flags[orig_i]:
-                    kept_set.add(orig_i)
+                    must_keep.add(orig_i)
                     if orig_i > 0:
-                        kept_set.add(orig_i - 1)
-                elif pos % stride == 0:
-                    kept_set.add(orig_i)
-            kept_set.add(0)
-            kept_set.add(n - 1)
+                        must_keep.add(orig_i - 1)
+            optional = [orig_i for orig_i in indices if orig_i not in must_keep]
+            kept_set = set(must_keep)
+            budget = max(0, max_points * 2 - len(must_keep))
+            if optional and budget > 0:
+                stride = max(1, int(math.ceil(len(optional) / float(budget))))
+                for pos, orig_i in enumerate(optional):
+                    if pos % stride == 0:
+                        kept_set.add(orig_i)
             indices = sorted(kept_set)
 
     pts = []
@@ -504,7 +507,7 @@ def _build_attribution_buckets(
         key_fn = lambda dt: dt.strftime("%Y-%m-%d %H")
 
     for r in ledger_rows or []:
-        if r.get("status") == "long_gap":
+        if r.get("status") == "long_gap" or r.get("_is_excursion"):
             continue
         end_dt = parse_local_naive(r.get("endIso") or r.get("startIso"))
         if not end_dt or end_dt < win_start_dt:
@@ -686,7 +689,7 @@ def _build_external_bursts(
     cg_intervals = []
     gem_turns = []
     for r in ledger_rows or []:
-        if r.get("status") == "long_gap":
+        if r.get("status") == "long_gap" or r.get("_is_excursion"):
             continue
         s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0)
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
@@ -710,7 +713,9 @@ def _build_external_bursts(
     active_clusters = []
     cur_cl = None
     for idx, c in enumerate(clean_rows or []):
-        is_active_tick = (not c["idle"]) and (c["pool_gaps"]["gw"] <= 300.0)
+        prev_c = clean_rows[idx - 1] if idx > 0 else None
+        is_exc_or_rec = _is_excursion_row(c) or _is_excursion_recovery_row(c, prev_c)
+        is_active_tick = (not is_exc_or_rec) and (not c["idle"]) and (c["pool_gaps"]["gw"] <= 300.0)
         if is_active_tick:
             if cur_cl is None or (c["ts"] - cur_cl["end"]) > 180.0:
                 if cur_cl is not None:
