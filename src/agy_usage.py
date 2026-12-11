@@ -10,6 +10,7 @@ CLI Viewer, Backfiller & Model Calibrator for Antigravity Local Quota + Token Tr
 
 import argparse
 import bisect
+import heapq
 import json
 import os
 import shutil
@@ -55,6 +56,12 @@ POOL_KEYS = ("gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly")
 W_INPUT = 1.0
 W_CACHE = 0.05
 W_OUTPUT = 5.0
+# Empirical 3P (Claude/GPT) relative token weights (normalized to uncached/cache-write input = 1.0):
+# uncached input = 1.0, cache_read = 0.04, output (incl. thinking) = 4.0
+W_3P_INPUT = 1.0
+W_3P_CACHE = 0.04
+W_3P_OUTPUT = 4.0
+CEILING_CLAMP_PCT = 99.999
 DEFAULT_FIVE_H_RATIO = 4.0
 FIVE_H_TO_WEEKLY = 1.0 / DEFAULT_FIVE_H_RATIO
 
@@ -134,19 +141,55 @@ def sum_step_list_tokens(step_list):
     return {"input": in_t, "cacheRead": cr_t, "output": out_t, "compactions": comp, "count": len(step_list)}
 
 
+def _resolve_checkpoint_model_in_sequence(explicit_models, idx, fallback_model=""):
+    """
+    Resolve an unlabeled CHECKPOINT step's billing model.
+    Compaction checkpoints run on Gemini rather than 3P (Claude/GPT) models:
+    prefer nearest following non-3P model, then nearest preceding non-3P model,
+    then non-3P fallback; never attribute an unlabeled CHECKPOINT to Claude/GPT.
+    """
+    n = len(explicit_models)
+    for j in range(idx + 1, n):
+        m_j = explicit_models[j]
+        if m_j and not is_third_party_model(m_j):
+            return m_j
+    for j in range(idx - 1, -1, -1):
+        m_j = explicit_models[j]
+        if m_j and not is_third_party_model(m_j):
+            return m_j
+    fb = str(fallback_model or "").strip()
+    if fb and not is_third_party_model(fb):
+        return fb
+    return "auto"
+
+
 def split_turn_steps_by_model(r):
     """
     Split a ledger turn's `tokenSteps` by per-step model when a turn spans multiple models
     (or when step models differ from the Stop hook's `r["model"]`).
+    Unlabeled CHECKPOINT steps never inherit a 3P (Claude/GPT) model.
     """
     tsteps = r.get("tokenSteps") or []
     hook_m = str(r.get("model") or "auto").strip()
-    if any(isinstance(s, dict) and str(s.get("model") or "").strip() for s in tsteps):
+    dict_steps = [s for s in tsteps if isinstance(s, dict)]
+    explicit_models = [str(s.get("model") or "").strip() for s in dict_steps]
+    has_any_step_model = any(explicit_models)
+    has_unmodeled_ckpt_in_3p = (
+        is_third_party_model(hook_m)
+        and any(s.get("type") == "CHECKPOINT" and not explicit_models[i] for i, s in enumerate(dict_steps))
+    )
+    if has_any_step_model or has_unmodeled_ckpt_in_3p:
         groups = {}
-        for s in tsteps:
-            if not isinstance(s, dict):
-                continue
-            sm = str(s.get("model") or hook_m or "auto").strip()
+        first_m = next((m for m in explicit_models if m), "")
+        last_m = ""
+        for idx, s in enumerate(dict_steps):
+            sm = explicit_models[idx]
+            if sm:
+                last_m = sm
+            elif s.get("type") == "CHECKPOINT":
+                sm = _resolve_checkpoint_model_in_sequence(explicit_models, idx, fallback_model=hook_m)
+            else:
+                sm = last_m or first_m or hook_m or "auto"
             groups.setdefault(sm, []).append(s)
         if len(groups) >= 2 or (len(groups) == 1 and next(iter(groups.keys())) != hook_m):
             return {m_k: sum_step_list_tokens(s_list) for m_k, s_list in groups.items()}
@@ -161,13 +204,21 @@ def split_turn_steps_by_model(r):
     return None
 
 
-def eq_input_1m(tokens_dict):
+def model_token_weights(model_name=None):
+    """Return `(w_input, w_cache, w_output)` relative weights for `model_name`."""
+    if model_name and is_third_party_model(model_name):
+        return W_3P_INPUT, W_3P_CACHE, W_3P_OUTPUT
+    return W_INPUT, W_CACHE, W_OUTPUT
+
+
+def eq_input_1m(tokens_dict, model_name=None):
     if not tokens_dict:
         return 0.0
+    w_in, w_cr, w_out = model_token_weights(model_name)
     in_t = float(tokens_dict.get("input") or 0)
     cr_t = float(tokens_dict.get("cacheRead") or 0)
     out_t = float(tokens_dict.get("output") or 0)
-    return (W_INPUT * in_t + W_CACHE * cr_t + W_OUTPUT * out_t) / 1_000_000.0
+    return (w_in * in_t + w_cr * cr_t + w_out * out_t) / 1_000_000.0
 
 
 def load_user_config(config_path=None):
@@ -291,7 +342,7 @@ def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none", rate_schedu
             )
             if w_rate is None:
                 return None, False, ""
-            total_val += eq_input_1m(tok_m) * w_rate
+            total_val += eq_input_1m(tok_m, m_i) * w_rate
             any_est = any_est or is_est
         keys_set = set(by_m.keys())
         src = (
@@ -307,7 +358,7 @@ def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none", rate_schedu
     )
     if w_rate is None:
         return None, False, ""
-    return eq_input_1m(r.get("tokens") or {}) * w_rate, is_est, src_m
+    return eq_input_1m(r.get("tokens") or {}, m) * w_rate, is_est, src_m
 
 
 def row_theoretical_weekly(r, weekly_rates, rate_preset="none", rate_schedules=None):
@@ -315,6 +366,71 @@ def row_theoretical_weekly(r, weekly_rates, rate_preset="none", rate_schedules=N
         r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
     )
     return val
+
+
+def _row_pool_model_tokens(r):
+    """Return `{model: tokens_dict}` for a ledger row, split per step when step models are known."""
+    by_m = split_turn_steps_by_model(r)
+    if by_m:
+        return by_m
+    return {str(r.get("model") or "auto"): (r.get("tokens") or {})}
+
+
+def row_touches_pool(r, pool):
+    """True if any (per-step) model in row `r` bills the given pool (`gemini` or `claude_gpt`)."""
+    want_3p = pool == "claude_gpt"
+    return any(is_third_party_model(m) == want_3p for m in _row_pool_model_tokens(r))
+
+
+def row_pool_theoretical_weekly_info(r, weekly_rates, pool, rate_preset="none", rate_schedules=None):
+    """Return `(theoretical_weekly_pct_or_None, is_estimated)` of row `r` billed strictly to `pool`."""
+    want_3p = pool == "claude_gpt"
+    parts = _row_pool_model_tokens(r)
+    at_ts = _turn_epoch(r) if rate_schedules else None
+    total = 0.0
+    matched = 0
+    known = 0
+    any_est = False
+    for m_i, tok_m in parts.items():
+        if is_third_party_model(m_i) != want_3p:
+            continue
+        matched += 1
+        w_rate, is_est, _ = resolve_model_rate(
+            m_i, weekly_rates, rate_preset=rate_preset, at_ts=at_ts, rate_schedules=rate_schedules
+        )
+        if w_rate is None:
+            continue
+        known += 1
+        any_est = any_est or is_est
+        total += eq_input_1m(tok_m, m_i) * w_rate
+    if matched > 0 and known == 0:
+        return None, False
+    return total, any_est
+
+
+def row_pool_theoretical_weekly(r, weekly_rates, pool, rate_preset="none", rate_schedules=None):
+    """Theoretical weekly % of row `r` billed to `pool`, splitting plan/execute mixed turns by step model.
+
+    Returns 0.0 if the row has no steps in this pool, None if no same-pool model has a rate.
+    When a mixed turn has both calibrated and uncalibrated models in the same pool, returns the
+    calibrated portion instead of discarding the whole turn.
+    """
+    val, _ = row_pool_theoretical_weekly_info(
+        r, weekly_rates, pool, rate_preset=rate_preset, rate_schedules=rate_schedules
+    )
+    return val
+
+
+def is_missing_tokens_row(r):
+    """Return True when a ledger row genuinely lacks bound token details and is eligible for backfill."""
+    if not isinstance(r, dict):
+        return False
+    tok = r.get("tokens")
+    if isinstance(tok, dict) and int(tok.get("billedSteps") or 0) > 0:
+        return False
+    if isinstance(tok, dict) and str(r.get("terminationReason") or "").upper() == "ERROR":
+        return False
+    return True
 
 
 def get_hook_enabled(hooks_json_path=HOOKS_JSON_PATH):
@@ -416,13 +532,15 @@ def load_entries(ledger_path=LEDGER_PATH):
     if not os.path.exists(ledger_path):
         return []
     rows = []
-    with open(ledger_path, "r", encoding="utf-8") as f:
+    with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    rows.append(obj)
             except Exception:
                 continue
     return rows
@@ -765,6 +883,7 @@ def get_calibration_snapshot_cached(monitor_log=None, ledger_path=None):
 
     if ledger_rows:
         overlapping, all_clusters = build_overlap_clusters(ledger_rows)
+        live_rows = collect_live_unrecorded_turns(ledger_rows, time.time() - 8.0 * 86400.0)
         gem_ratio, gem_n, gem_cal = estimate_five_h_ratio(
             ledger_rows, monitor_rows=mon_all, pool="gemini", clean_rows=base_clean
         )
@@ -779,6 +898,7 @@ def get_calibration_snapshot_cached(monitor_log=None, ledger_path=None):
             clean_rows=base_clean,
             gem_ratio=gem_ratio,
             return_schedules=True,
+            extra_overlap_rows=live_rows,
         )
     else:
         overlapping, all_clusters = set(), []
@@ -860,21 +980,21 @@ def _read_transcript_billed_steps_cached(tp, mtime_ns, size):
                 seen_keys.add(s_key)
                 ep = parse_iso_epoch(at_str)
                 sm = str(obj.get("model") or "").strip()
-                parsed.append([step_idx, ep, at_str, sm, in_t, cr_t, out_t])
+                is_ckpt = str(obj.get("type") or "") == "CHECKPOINT"
+                parsed.append([step_idx, ep, at_str, sm, in_t, cr_t, out_t, is_ckpt])
     except Exception:
         return []
 
-    first_m = ""
-    for st in parsed:
-        if st[3]:
-            first_m = st[3]
-            break
+    explicit_models = [st[3] for st in parsed]
+    first_m = next((m for m in explicit_models if m), "")
     last_m = first_m
     final_steps = []
-    for st in parsed:
+    for idx, st in enumerate(parsed):
         m_val = st[3]
         if m_val:
             last_m = m_val
+        elif st[7]:
+            m_val = _resolve_checkpoint_model_in_sequence(explicit_models, idx)
         else:
             m_val = last_m
         final_steps.append((st[0], st[1], st[2], m_val or "auto", st[4], st[5], st[6]))
@@ -1388,6 +1508,16 @@ def run_backfill():
     enriched = 0
     already = 0
     unmatched = 0
+    patches = {}
+
+    def _row_key(row_obj):
+        return (
+            row_obj.get("ts"),
+            row_obj.get("startTs"),
+            row_obj.get("endIso"),
+            row_obj.get("conversationId"),
+            row_obj.get("model"),
+        )
 
     for r in rows:
         tok = r.get("tokens")
@@ -1418,7 +1548,26 @@ def run_backfill():
                     tok["subagentCalls"] = sub_calls
                     if full_uuid and not r.get("conversationUuid"):
                         r["conversationUuid"] = full_uuid
+                    step_models = {
+                        int(s["step"]): s["model"]
+                        for s in tsteps
+                        if isinstance(s, dict) and s.get("step") is not None and s.get("model")
+                    }
+                    patches.setdefault(_row_key(r), []).append(
+                        {
+                            "kind": "enrich",
+                            "models": models_list,
+                            "searchWebCalls": sw_calls,
+                            "errorSteps": err_steps,
+                            "subagentCalls": sub_calls,
+                            "step_models": step_models,
+                            "conversationUuid": full_uuid,
+                        }
+                    )
                     enriched += 1
+            continue
+
+        if not is_missing_tokens_row(r):
             continue
 
         short_id = str(r.get("conversationId") or "")[:8]
@@ -1442,10 +1591,21 @@ def run_backfill():
                 break
 
         if matched_summary:
-            r["startTs"] = round(float(start_ep), 3)
+            r_key = _row_key(r)
+            new_start_ts = round(float(start_ep), 3)
+            r["startTs"] = new_start_ts
             r["conversationUuid"] = matched_uuid
             r["tokens"] = matched_summary
             r["tokenSteps"] = matched_steps
+            patches.setdefault(r_key, []).append(
+                {
+                    "kind": "backfill",
+                    "startTs": new_start_ts,
+                    "conversationUuid": matched_uuid,
+                    "tokens": matched_summary,
+                    "tokenSteps": matched_steps,
+                }
+            )
             for st_item in matched_steps:
                 if isinstance(st_item, dict) and st_item.get("step") is not None:
                     s_key = _step_identity_key(st_item["step"], st_item.get("at") or "")
@@ -1457,9 +1617,37 @@ def run_backfill():
 
     if updated > 0 or enriched > 0:
         with file_lock(LEDGER_PATH + ".lock", timeout_sec=10.0):
+            latest_rows = load_entries(LEDGER_PATH)
+            for lr in latest_rows:
+                q = patches.get(_row_key(lr))
+                if not q:
+                    continue
+                p = q.pop(0)
+                if p["kind"] == "enrich":
+                    ltok = lr.get("tokens")
+                    if isinstance(ltok, dict):
+                        ltok["models"] = p["models"]
+                        ltok["searchWebCalls"] = p["searchWebCalls"]
+                        ltok["errorSteps"] = p["errorSteps"]
+                        ltok["subagentCalls"] = p["subagentCalls"]
+                    step_models = p["step_models"]
+                    for ls in lr.get("tokenSteps") or []:
+                        if isinstance(ls, dict) and ls.get("step") is not None and not ls.get("model"):
+                            sm = step_models.get(int(ls["step"]))
+                            if sm:
+                                ls["model"] = sm
+                    if p["conversationUuid"] and not lr.get("conversationUuid"):
+                        lr["conversationUuid"] = p["conversationUuid"]
+                elif p["kind"] == "backfill":
+                    ltok = lr.get("tokens")
+                    if not (isinstance(ltok, dict) and int(ltok.get("billedSteps") or 0) > 0):
+                        lr["startTs"] = p["startTs"]
+                        lr["conversationUuid"] = p["conversationUuid"]
+                        lr["tokens"] = p["tokens"]
+                        lr["tokenSteps"] = p["tokenSteps"]
             if os.path.exists(LEDGER_PATH):
                 shutil.copy2(LEDGER_PATH, LEDGER_PATH + ".bak")
-            content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+            content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in latest_rows)
             atomic_write_text(LEDGER_PATH, content)
 
     sync_res = sync_untracked_transcripts(
@@ -1599,17 +1787,26 @@ def build_overlap_clusters(rows):
         if s_ep is not None and e_ep is not None:
             intervals.append((float(s_ep), float(e_ep), idx, r))
 
-    overlapping = set()
-    n = len(intervals)
-    for i in range(n):
-        s1, e1, idx1, _ = intervals[i]
-        for j in range(i + 1, n):
-            s2, e2, idx2, _ = intervals[j]
-            if min(e1, e2) - max(s1, s2) > 2.0:
-                overlapping.add(idx1)
-                overlapping.add(idx2)
-
     intervals.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    # O(N log N) sweep-line equivalent to pairwise min(e1, e2) - max(s1, s2) > 2.0
+    overlapping = set()
+    max_e = None
+    unmarked_heap = []
+    for s_ep, e_ep, idx, _r in intervals:
+        while unmarked_heap and unmarked_heap[0][0] <= s_ep + 2.0:
+            heapq.heappop(unmarked_heap)
+        if e_ep - s_ep <= 2.0:
+            continue
+        if max_e is not None and max_e - s_ep > 2.0:
+            overlapping.add(idx)
+            while unmarked_heap:
+                overlapping.add(heapq.heappop(unmarked_heap)[1])
+        else:
+            heapq.heappush(unmarked_heap, (e_ep, idx))
+        if max_e is None or e_ep > max_e:
+            max_e = e_ep
+
     clusters = []
     for s_ep, e_ep, idx, r in intervals:
         if not clusters:
@@ -1639,6 +1836,17 @@ def _robust_median(vals):
     return statistics.median(inliers) if inliers else med
 
 
+def _is_pool_ceiling_clamped(pool_obj):
+    """True when a pool's start or end is clamped at the 100% exhaustion ceiling."""
+    if not isinstance(pool_obj, dict):
+        return False
+    s_val = pool_obj.get("start")
+    e_val = pool_obj.get("end")
+    return (s_val is not None and float(s_val) >= CEILING_CLAMP_PCT) or (
+        e_val is not None and float(e_val) >= CEILING_CLAMP_PCT
+    )
+
+
 def estimate_five_h_ratio(rows, monitor_rows=None, pool="gemini", default_ratio=DEFAULT_FIVE_H_RATIO, clean_rows=None):
     """
     Dynamically estimate `Δ5h / ΔWeekly` (e.g. 4.0 on Google AI Ultra) from clean
@@ -1647,19 +1855,29 @@ def estimate_five_h_ratio(rows, monitor_rows=None, pool="gemini", default_ratio=
     """
     samples = []
     is_3p = pool in ("claude_gpt", "3p", "cg")
+    target_pool = "claude_gpt" if is_3p else "gemini"
+    other_pool = "gemini" if is_3p else "claude_gpt"
     pk5 = "claude_gpt_5h" if is_3p else "gemini_5h"
     pkw = "claude_gpt_weekly" if is_3p else "gemini_weekly"
 
     for r in rows or []:
         if r.get("status") != "ok" or r.get("_any_mid_reset") or r.get("_any_false_reset"):
             continue
-        m_name = str(r.get("model") or "")
-        if is_third_party_model(m_name) != is_3p:
+        if not row_touches_pool(r, target_pool) or row_touches_pool(r, other_pool):
             continue
         pools = r.get("pools") or {}
         p5 = pools.get(pk5) or {}
         pw = pools.get(pkw) or {}
-        if p5.get("_mid_reset") or p5.get("_false_reset") or pw.get("_mid_reset") or pw.get("_false_reset"):
+        if (
+            p5.get("_mid_reset")
+            or p5.get("_false_reset")
+            or p5.get("_between_reset")
+            or pw.get("_mid_reset")
+            or pw.get("_false_reset")
+            or pw.get("_between_reset")
+            or _is_pool_ceiling_clamped(p5)
+            or _is_pool_ceiling_clamped(pw)
+        ):
             continue
         if p5.get("start") is None or pw.get("start") is None:
             continue
@@ -1682,6 +1900,10 @@ def estimate_five_h_ratio(rows, monitor_rows=None, pool="gemini", default_ratio=
             if c["window_resets"][rk5] or c["window_resets"][rkw]:
                 continue
             if c["reset_flags"][rk5] or c["reset_flags"][rkw]:
+                continue
+            if (c.get(rk5) is not None and float(c[rk5]) >= CEILING_CLAMP_PCT) or (
+                c.get(rkw) is not None and float(c[rkw]) >= CEILING_CLAMP_PCT
+            ):
                 continue
             d5 = float(c.get(dk5) or 0.0)
             dw = float(c.get(dkw) or 0.0)
@@ -1736,7 +1958,9 @@ def _is_quiet_golden_interval(
     return True
 
 
-def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w):
+def _collect_isolated_transcript_golden_samples(
+    rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w, extra_overlap_rows=None
+):
     """
     Collect high-confidence golden samples from isolated `transcript_only` turns using
     1-minute monitor plateaus (requires >=2 flat pre-ticks and >=3 flat post-ticks).
@@ -1745,15 +1969,19 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
         return {}
 
     intervals_by_pool = {False: [], True: []}
-    for i, r in enumerate(rows):
-        st = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
-        et = r.get("ts") or parse_iso_epoch(r.get("endIso")) or st
-        if st is None or et is None:
-            continue
-        by_m = split_turn_steps_by_model(r)
-        models_in_row = list(by_m.keys()) if by_m else [str(r.get("model") or "auto")]
-        for is_3p in {is_third_party_model(mk) for mk in models_in_row}:
-            intervals_by_pool[is_3p].append((float(st), float(et), i))
+
+    def _add_pool_intervals(seq, prefix):
+        for i, r in enumerate(seq or []):
+            st = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
+            et = r.get("ts") or parse_iso_epoch(r.get("endIso")) or st
+            if st is None or et is None:
+                continue
+            models_in_row = list(_row_pool_model_tokens(r).keys())
+            for is_3p in {is_third_party_model(mk) for mk in models_in_row}:
+                intervals_by_pool[is_3p].append((float(st), float(et), (prefix, i)))
+
+    _add_pool_intervals(rows, "row")
+    _add_pool_intervals(extra_overlap_rows, "extra")
 
     collected = {}
     for idx, r in enumerate(rows):
@@ -1762,14 +1990,14 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
         tok = r.get("tokens") or {}
         if int(tok.get("searchWebCalls") or 0) > 0 or int(tok.get("errorSteps") or 0) > 0:
             continue
-        eq1m = eq_input_1m(tok)
-        if eq1m < 0.005:
-            continue
         by_m = split_turn_steps_by_model(r)
         if by_m is not None and len(by_m) >= 2:
             continue
         m = next(iter(by_m.keys())) if (by_m and len(by_m) == 1) else str(r.get("model") or "auto")
         if not m or m == "auto":
+            continue
+        eq1m = eq_input_1m(tok, m)
+        if eq1m < 0.005:
             continue
         is_3p = is_third_party_model(m)
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
@@ -1778,9 +2006,10 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
             continue
         s_ep = float(s_ep)
         e_ep = float(e_ep)
+        my_tag = ("row", idx)
         if any(
-            i != idx and ts_e >= s_ep - 90.0 and ts_s <= e_ep + 180.0
-            for ts_s, ts_e, i in intervals_by_pool[is_3p]
+            tag != my_tag and ts_e >= s_ep - 90.0 and ts_s <= e_ep + 180.0
+            for ts_s, ts_e, tag in intervals_by_pool[is_3p]
         ):
             continue
 
@@ -1809,6 +2038,8 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
             continue
         pre_w0, pre_w1 = float(mb0[kw]), float(mb1[kw])
         post_ws = (float(ma0[kw]), float(ma1[kw]), float(ma2[kw]))
+        if pre_w1 >= CEILING_CLAMP_PCT or float(ma0[kw]) >= CEILING_CLAMP_PCT:
+            continue
         if abs(pre_w0 - pre_w1) >= 1e-4 or (max(post_ws) - min(post_ws)) >= 1e-4:
             continue
         dw = float(ma0[kw]) - pre_w1
@@ -1822,6 +2053,8 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
                 continue
             pre_50, pre_51 = float(mb0[k5]), float(mb1[k5])
             post_5s = (float(ma0[k5]), float(ma1[k5]), float(ma2[k5]))
+            if pre_51 >= CEILING_CLAMP_PCT or float(ma0[k5]) >= CEILING_CLAMP_PCT:
+                continue
             if abs(pre_50 - pre_51) >= 1e-4 or (max(post_5s) - min(post_5s)) >= 1e-4:
                 continue
             d5 = float(ma0[k5]) - pre_51
@@ -1903,16 +2136,20 @@ def calibrate_weekly_model_rates(
     clean_rows=None,
     gem_ratio=None,
     return_schedules=False,
+    extra_overlap_rows=None,
 ):
     """
     Calibrate Weekly % per 1M Equivalent Input per model:
       - Uses dynamically inferred 5h:Weekly ratio (`estimate_five_h_ratio`) when 5h pool exists,
         preserving 4x precision while generalizing beyond AI Ultra (4:1).
       - Falls back cleanly to weekly-only delta when 5h pool is absent.
+      - Uses per-pool interval overlap isolation (including in-flight `extra_overlap_rows`)
+        so cross-pool concurrency never blocks calibration and concurrent same-pool swarm
+        activity cannot poison a single-turn sample.
       - Prefers quiet-window golden samples (`monitor_rows`), supplements with isolated
         `transcript_only` monitor-verified samples, detects mid-history regime shifts
         (returning piecewise rate schedules when `return_schedules=True`), and runs Pass-2
-        residual solver for clean mixed-model turns.
+        residual solver per pool for clean mixed-model turns.
     """
     if gem_ratio is None:
         gem_ratio, _, _ = estimate_five_h_ratio(
@@ -1936,36 +2173,98 @@ def calibrate_weekly_model_rates(
         )
         mon_ts = [float(m["ts"]) for m in mon_ok]
 
+    # Build per-pool sorted intervals + prefix-max end times for O(log N) same-pool overlap queries
+    pool_intervals = {False: [], True: []}
+
+    def _index_pool_intervals(seq, prefix):
+        for i, r in enumerate(seq or []):
+            st = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
+            et = r.get("ts") or parse_iso_epoch(r.get("endIso")) or st
+            if st is None or et is None:
+                continue
+            st_f, et_f = float(st), float(et)
+            models_in_row = list(_row_pool_model_tokens(r).keys())
+            for p_is_3p in {is_third_party_model(mk) for mk in models_in_row}:
+                pool_intervals[p_is_3p].append((st_f, et_f, (prefix, i)))
+
+    _index_pool_intervals(rows, "row")
+    _index_pool_intervals(extra_overlap_rows, "extra")
+
+    pool_starts = {}
+    pool_prefix_max_e = {}
+    for p_key in (False, True):
+        ivs = pool_intervals[p_key]
+        ivs.sort(key=lambda x: (x[0], x[1]))
+        pool_starts[p_key] = [x[0] for x in ivs]
+        pmax = []
+        cur_m = float("-inf")
+        for _, et_f, _ in ivs:
+            if et_f > cur_m:
+                cur_m = et_f
+            pmax.append(cur_m)
+        pool_prefix_max_e[p_key] = pmax
+
+    def _has_same_pool_overlap(s_ep, e_ep, is_3p_pool, exclude_tags):
+        if s_ep is None or e_ep is None:
+            return False
+        s_val = float(s_ep)
+        e_val = float(e_ep)
+        if e_val - s_val <= 2.0:
+            return False
+        p_key = bool(is_3p_pool)
+        ivs = pool_intervals[p_key]
+        if not ivs:
+            return False
+        hi = bisect.bisect_left(pool_starts[p_key], e_val - 2.0)
+        pmax = pool_prefix_max_e[p_key]
+        for k in range(hi - 1, -1, -1):
+            if pmax[k] <= s_val + 2.0:
+                break
+            ts_s, ts_e, tag = ivs[k]
+            if tag in exclude_tags:
+                continue
+            if min(e_val, ts_e) - max(s_val, ts_s) > 2.0:
+                return True
+        return False
+
     regular_samples = {}
     golden_samples = {}
     pass2_candidates = []
 
     for idx, r in enumerate(rows):
-        if idx in overlapping_indices or r.get("status") != "ok":
+        if r.get("status") != "ok":
             continue
         if r.get("_any_mid_reset"):
             continue
         tok = r.get("tokens") or {}
         if int(tok.get("searchWebCalls") or 0) > 0 or int(tok.get("errorSteps") or 0) > 0:
             continue
-        eq1m = eq_input_1m(tok)
-        if eq1m < 0.003:
-            continue
         by_m = split_turn_steps_by_model(r)
         if by_m is not None and len(by_m) >= 2:
-            pass2_candidates.append((r, by_m))
+            pass2_candidates.append((idx, r, by_m))
             continue
 
         m = next(iter(by_m.keys())) if (by_m and len(by_m) == 1) else str(r.get("model") or "auto")
+        eq1m = eq_input_1m(tok, m)
+        if eq1m < 0.003:
+            continue
         pools = r.get("pools") or {}
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
+        is_3p = is_third_party_model(m)
+        if _has_same_pool_overlap(s_ep, e_ep, is_3p, {("row", idx)}):
+            continue
         sample_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
 
-        if is_third_party_model(m):
+        if is_3p:
             p5 = pools.get("claude_gpt_5h") or {}
             pw = pools.get("claude_gpt_weekly") or {}
-            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("start") is None:
+            if (
+                pw.get("_mid_reset")
+                or pw.get("_false_reset")
+                or pw.get("start") is None
+                or _is_pool_ceiling_clamped(pw)
+            ):
                 continue
             dw = float(pw.get("delta") or 0.0)
             if dw < 0.0:
@@ -1981,7 +2280,14 @@ def calibrate_weekly_model_rates(
         else:
             p5 = pools.get("gemini_5h") or {}
             pw = pools.get("gemini_weekly") or {}
-            if p5.get("_mid_reset") or p5.get("_false_reset") or pw.get("_false_reset"):
+            if (
+                p5.get("_mid_reset")
+                or p5.get("_false_reset")
+                or pw.get("_mid_reset")
+                or pw.get("_false_reset")
+                or _is_pool_ceiling_clamped(pw)
+                or _is_pool_ceiling_clamped(p5)
+            ):
                 continue
             if pw.get("start") is None:
                 continue
@@ -2017,6 +2323,7 @@ def calibrate_weekly_model_rates(
         if len(items) < 2:
             continue
         cluster_rows = [r for _, r in items]
+        cluster_tags = {("row", r_idx) for r_idx, _ in items}
         if any(
             r.get("status") != "ok"
             or r.get("_any_false_reset")
@@ -2041,39 +2348,67 @@ def calibrate_weekly_model_rates(
             continue
         m = next(iter(row_models))
 
-        cluster_eq1m = sum(eq_input_1m(r.get("tokens") or {}) for r in cluster_rows)
+        cluster_eq1m = sum(eq_input_1m(r.get("tokens") or {}, m) for r in cluster_rows)
         if cluster_eq1m < 0.005:
             continue
 
         is_3p_m = is_third_party_model(m)
+        if _has_same_pool_overlap(s_ep, e_ep, is_3p_m, cluster_tags):
+            continue
         pk5 = "claude_gpt_5h" if is_3p_m else "gemini_5h"
         pkw = "claude_gpt_weekly" if is_3p_m else "gemini_weekly"
 
         s5_list, e5_list, sw_list, ew_list = [], [], [], []
         epochs_5h = set()
+        epochs_wk = set()
+        wk_bad = False
+        p5_bad = False
         for r in cluster_rows:
             p5 = (r.get("pools") or {}).get(pk5) or {}
             pw = (r.get("pools") or {}).get(pkw) or {}
-            epochs_5h.add(p5.get("_win_epoch", 0))
-            if p5.get("start") is not None and p5.get("end") is not None:
+            if (
+                pw.get("_mid_reset")
+                or pw.get("_false_reset")
+                or pw.get("_between_reset")
+                or _is_pool_ceiling_clamped(pw)
+                or pw.get("start") is None
+                or pw.get("end") is None
+            ):
+                wk_bad = True
+                break
+            epochs_wk.add(pw.get("_win_epoch", 0))
+            sw_list.append(float(pw["start"]))
+            ew_list.append(float(pw["end"]))
+            if (
+                p5.get("start") is not None
+                and p5.get("end") is not None
+                and not p5.get("_mid_reset")
+                and not p5.get("_false_reset")
+                and not p5.get("_between_reset")
+                and not _is_pool_ceiling_clamped(p5)
+            ):
+                epochs_5h.add(p5.get("_win_epoch", 0))
                 s5_list.append(float(p5["start"]))
                 e5_list.append(float(p5["end"]))
-            if pw.get("start") is not None and pw.get("end") is not None:
-                sw_list.append(float(pw["start"]))
-                ew_list.append(float(pw["end"]))
+            else:
+                p5_bad = True
 
-        if not sw_list:
+        if wk_bad or len(sw_list) != len(cluster_rows) or len(epochs_wk) != 1:
             continue
 
         s_wk, e_wk = min(sw_list), max(ew_list)
+        if e_wk >= CEILING_CLAMP_PCT:
+            continue
         c_dw = e_wk - s_wk
         if c_dw < -1e-6:
             continue
         c_dw = max(0.0, c_dw)
 
-        has_5h = (len(epochs_5h) == 1 and len(s5_list) == len(cluster_rows))
+        has_5h = (not p5_bad) and len(epochs_5h) == 1 and len(s5_list) == len(cluster_rows)
         if has_5h:
             s_5h, e_5h = min(s5_list), max(e5_list)
+            if e_5h >= CEILING_CLAMP_PCT:
+                continue
             c_d5 = e_5h - s_5h
             if c_d5 < -1e-6:
                 continue
@@ -2112,7 +2447,7 @@ def calibrate_weekly_model_rates(
     # Merge isolated monitor-verified transcript_only golden samples when hook data is missing
     if mon_ok:
         ts_golden = _collect_isolated_transcript_golden_samples(
-            rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w
+            rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w, extra_overlap_rows=extra_overlap_rows
         )
         for m, pts in ts_golden.items():
             regular_samples.setdefault(m, []).extend(pts)
@@ -2150,82 +2485,99 @@ def calibrate_weekly_model_rates(
             selected_samples[m] = chosen
             rates_weekly[m] = _robust_median(chosen)
 
-    # Pass 2: residual solver for clean mixed turns
+    # Pass 2: per-pool residual solver for clean mixed turns
     pass2_regular = {}
     pass2_golden = {}
-    for r, by_m in pass2_candidates:
-        unknown = [mk for mk in by_m if mk not in rates_weekly]
-        if len(unknown) != 1:
-            continue
-        mu = unknown[0]
-        eq_u = eq_input_1m(by_m[mu])
-        if eq_u < 0.02:
-            continue
-
+    for idx, r, by_m_full in pass2_candidates:
         pools = r.get("pools") or {}
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
         mix_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
-        known_est = 0.0
-        for mk in by_m:
-            if mk == mu:
-                continue
-            r_mk, _, _ = resolve_model_rate(
-                mk, rates_weekly, at_ts=mix_ts, rate_schedules=rate_schedules
-            )
-            known_est += eq_input_1m(by_m[mk]) * float(r_mk or 0.0)
 
-        if is_third_party_model(mu):
-            p5 = pools.get("claude_gpt_5h") or {}
-            pw = pools.get("claude_gpt_weekly") or {}
-            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("start") is None:
+        for pool_3p in sorted({is_third_party_model(mk) for mk in by_m_full}):
+            if _has_same_pool_overlap(s_ep, e_ep, pool_3p, {("row", idx)}):
                 continue
-            obs_w = float(pw.get("delta") or 0.0)
-            if obs_w <= 0.0:
+            by_m = {mk: tm for mk, tm in by_m_full.items() if is_third_party_model(mk) == pool_3p}
+            unknown = [mk for mk in by_m if mk not in rates_weekly]
+            if len(unknown) != 1:
                 continue
-            resid = obs_w - known_est
-            if resid >= 0.0:
-                val = resid / eq_u
-                pass2_regular.setdefault(mu, []).append(val)
-                if _is_quiet_golden_interval(
-                    s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
-                    mon_ts, mon_ok, is_3p=True, weekly_only=(p5.get("start") is None)
+            mu = unknown[0]
+            eq_u = eq_input_1m(by_m[mu], mu)
+            if eq_u < 0.02:
+                continue
+
+            known_est = 0.0
+            for mk in by_m:
+                if mk == mu:
+                    continue
+                r_mk, _, _ = resolve_model_rate(
+                    mk, rates_weekly, at_ts=mix_ts, rate_schedules=rate_schedules
+                )
+                known_est += eq_input_1m(by_m[mk], mk) * float(r_mk or 0.0)
+
+            if pool_3p:
+                p5 = pools.get("claude_gpt_5h") or {}
+                pw = pools.get("claude_gpt_weekly") or {}
+                if (
+                    pw.get("_mid_reset")
+                    or pw.get("_false_reset")
+                    or pw.get("start") is None
+                    or _is_pool_ceiling_clamped(pw)
                 ):
-                    pass2_golden.setdefault(mu, []).append(val)
-        else:
-            p5 = pools.get("gemini_5h") or {}
-            pw = pools.get("gemini_weekly") or {}
-            if p5.get("_mid_reset") or p5.get("_false_reset") or pw.get("_false_reset"):
-                continue
-            if pw.get("start") is None:
-                continue
-            dw = float(pw.get("delta") or 0.0)
-            has_5h = p5.get("start") is not None and p5.get("end") is not None
-            if has_5h:
-                d5 = float(p5.get("delta") or 0.0)
-                if d5 < 0.0 or dw <= 0.0 or abs((d5 / dw) - gem_ratio) / gem_ratio > 0.05:
                     continue
-                resid = (d5 * gem_5h_to_w) - known_est
-                if resid >= 0.0:
-                    val = resid / eq_u
-                    pass2_regular.setdefault(mu, []).append(val)
-                    if abs((d5 / dw) - gem_ratio) / gem_ratio <= 0.015 and _is_quiet_golden_interval(
-                        s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
-                        mon_ts, mon_ok, is_3p=False, weekly_only=False
-                    ):
-                        pass2_golden.setdefault(mu, []).append(val)
-            else:
-                if dw <= 0.0:
+                obs_w = float(pw.get("delta") or 0.0)
+                if obs_w <= 0.0:
                     continue
-                resid = dw - known_est
+                resid = obs_w - known_est
                 if resid >= 0.0:
                     val = resid / eq_u
                     pass2_regular.setdefault(mu, []).append(val)
                     if _is_quiet_golden_interval(
-                        s_ep, e_ep, pw.get("start"), pw.get("end"), None, None,
-                        mon_ts, mon_ok, is_3p=False, weekly_only=True
+                        s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
+                        mon_ts, mon_ok, is_3p=True, weekly_only=(p5.get("start") is None)
                     ):
                         pass2_golden.setdefault(mu, []).append(val)
+            else:
+                p5 = pools.get("gemini_5h") or {}
+                pw = pools.get("gemini_weekly") or {}
+                if (
+                    p5.get("_mid_reset")
+                    or p5.get("_false_reset")
+                    or pw.get("_mid_reset")
+                    or pw.get("_false_reset")
+                    or _is_pool_ceiling_clamped(pw)
+                    or _is_pool_ceiling_clamped(p5)
+                ):
+                    continue
+                if pw.get("start") is None:
+                    continue
+                dw = float(pw.get("delta") or 0.0)
+                has_5h = p5.get("start") is not None and p5.get("end") is not None
+                if has_5h:
+                    d5 = float(p5.get("delta") or 0.0)
+                    if d5 < 0.0 or dw <= 0.0 or abs((d5 / dw) - gem_ratio) / gem_ratio > 0.05:
+                        continue
+                    resid = (d5 * gem_5h_to_w) - known_est
+                    if resid >= 0.0:
+                        val = resid / eq_u
+                        pass2_regular.setdefault(mu, []).append(val)
+                        if abs((d5 / dw) - gem_ratio) / gem_ratio <= 0.015 and _is_quiet_golden_interval(
+                            s_ep, e_ep, pw.get("start"), pw.get("end"), p5.get("start"), p5.get("end"),
+                            mon_ts, mon_ok, is_3p=False, weekly_only=False
+                        ):
+                            pass2_golden.setdefault(mu, []).append(val)
+                else:
+                    if dw <= 0.0:
+                        continue
+                    resid = dw - known_est
+                    if resid >= 0.0:
+                        val = resid / eq_u
+                        pass2_regular.setdefault(mu, []).append(val)
+                        if _is_quiet_golden_interval(
+                            s_ep, e_ep, pw.get("start"), pw.get("end"), None, None,
+                            mon_ts, mon_ok, is_3p=False, weekly_only=True
+                        ):
+                            pass2_golden.setdefault(mu, []).append(val)
 
     for mu in sorted(set(pass2_regular.keys()) | set(pass2_golden.keys())):
         if mu in rates_weekly:
@@ -2242,18 +2594,20 @@ def calibrate_weekly_model_rates(
     return rates_weekly, selected_samples
 
 
-def turn_measured_weekly_delta(r, five_h_to_weekly=FIVE_H_TO_WEEKLY):
-    """Compute single-turn measured Weekly % delta using `five_h_to_weekly`."""
-    m = str(r.get("model") or "auto")
+def _measured_cw_delta(r):
+    """Compute single-turn measured Claude/GPT Weekly % delta."""
     pools = r.get("pools") or {}
-    if is_third_party_model(m):
-        pw = pools.get("claude_gpt_weekly") or {}
-        if pw.get("_false_reset"):
-            return None, "false_reset"
-        if pw.get("_mid_reset"):
-            return max(0.0, float(pw.get("end") or 0.0)), "mid_reset"
-        return max(0.0, float(pw.get("delta") or 0.0)), "ok"
+    pw = pools.get("claude_gpt_weekly") or {}
+    if pw.get("_false_reset"):
+        return None, "false_reset"
+    if pw.get("_mid_reset"):
+        return max(0.0, float(pw.get("end") or 0.0)), "mid_reset"
+    return max(0.0, float(pw.get("delta") or 0.0)), "ok"
 
+
+def _measured_gw_delta(r, five_h_to_weekly=FIVE_H_TO_WEEKLY):
+    """Compute single-turn measured Gemini Weekly % delta using `five_h_to_weekly`."""
+    pools = r.get("pools") or {}
     p5 = pools.get("gemini_5h") or {}
     pw = pools.get("gemini_weekly") or {}
     if pw.get("_false_reset"):
@@ -2271,6 +2625,24 @@ def turn_measured_weekly_delta(r, five_h_to_weekly=FIVE_H_TO_WEEKLY):
         if abs(d5_w - dw) <= 0.002:
             return d5_w, "ok"
     return dw, ("5h_reset_ok" if p5.get("_mid_reset") else "ok")
+
+
+def turn_measured_weekly_delta(r, five_h_to_weekly=FIVE_H_TO_WEEKLY):
+    """Compute single-turn measured Weekly % delta using `five_h_to_weekly`."""
+    touches_gem = row_touches_pool(r, "gemini")
+    touches_cg = row_touches_pool(r, "claude_gpt")
+    if touches_cg and not touches_gem:
+        return _measured_cw_delta(r)
+    if touches_gem and not touches_cg:
+        return _measured_gw_delta(r, five_h_to_weekly=five_h_to_weekly)
+    gw_val, gw_kind = _measured_gw_delta(r, five_h_to_weekly=five_h_to_weekly)
+    cw_val, cw_kind = _measured_cw_delta(r)
+    if gw_val is None and cw_val is None:
+        return None, "false_reset"
+    tot = float(gw_val or 0.0) + float(cw_val or 0.0)
+    if gw_kind == "mid_reset" or cw_kind == "mid_reset":
+        return tot, "mid_reset"
+    return tot, "ok"
 
 
 def _compute_pool_active_and_span(
@@ -2324,6 +2696,7 @@ def _compute_pool_active_and_span(
     cur_ep = None
     hw_val = None
     is_gemini = pool_key == "gemini_weekly"
+    pool_name = "gemini" if is_gemini else "claude_gpt"
     pk_5h = "gemini_5h" if is_gemini else "claude_gpt_5h"
 
     for _c_s, _c_e, c_rows in clusters:
@@ -2336,8 +2709,8 @@ def _compute_pool_active_and_span(
         s5_clean, e5_clean, ep5_set = [], [], set()
 
         for r in c_rows:
-            r_est = row_theoretical_weekly(
-                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+            r_est = row_pool_theoretical_weekly(
+                r, weekly_rates, pool_name, rate_preset=rate_preset, rate_schedules=rate_schedules
             )
             if r_est is not None:
                 c_est += r_est
@@ -2420,6 +2793,8 @@ def summarize_period(
 ):
     turns = 0
     steps = 0
+    gem_turns = 0
+    gem_steps = 0
     cg_turns = 0
     cg_steps = 0
     long_gap_count = 0
@@ -2427,9 +2802,16 @@ def summarize_period(
     in_tok = 0
     cr_tok = 0
     out_tok = 0
+    gem_in_tok = 0
+    gem_cr_tok = 0
+    gem_out_tok = 0
+    cg_in_tok = 0
+    cg_cr_tok = 0
+    cg_out_tok = 0
     local_est_gw = 0.0
     local_est_cw = 0.0
-    has_fallback_est = False
+    has_fallback_est_gw = False
+    has_fallback_est_cw = False
     valid_items = []
 
     for r in rows:
@@ -2447,29 +2829,65 @@ def summarize_period(
         if r.get("_any_false_reset"):
             false_reset_count += 1
 
-        is_3p = is_third_party_model(r.get("model"))
+        parts = _row_pool_model_tokens(r)
+        touches_gem = any(not is_third_party_model(m_i) for m_i in parts)
+        touches_cg = any(is_third_party_model(m_i) for m_i in parts)
+
         turns += 1
         step_cnt = int(r.get("invocations", 1))
         steps += step_cnt
-        if is_3p:
+        if touches_gem:
+            gem_turns += 1
+        if touches_cg:
             cg_turns += 1
-            cg_steps += step_cnt
+
+        by_m = split_turn_steps_by_model(r)
+        if by_m:
+            for m_i, tok_m in by_m.items():
+                if is_third_party_model(m_i):
+                    cg_steps += int(tok_m.get("count") or 0)
+                    cg_in_tok += int(tok_m.get("input") or 0)
+                    cg_cr_tok += int(tok_m.get("cacheRead") or 0)
+                    cg_out_tok += int(tok_m.get("output") or 0)
+                else:
+                    gem_steps += int(tok_m.get("count") or 0)
+                    gem_in_tok += int(tok_m.get("input") or 0)
+                    gem_cr_tok += int(tok_m.get("cacheRead") or 0)
+                    gem_out_tok += int(tok_m.get("output") or 0)
+        else:
+            tok_fb = r.get("tokens") or {}
+            if touches_cg:
+                cg_steps += step_cnt
+                cg_in_tok += int(tok_fb.get("input") or 0)
+                cg_cr_tok += int(tok_fb.get("cacheRead") or 0)
+                cg_out_tok += int(tok_fb.get("output") or 0)
+            else:
+                gem_steps += step_cnt
+                gem_in_tok += int(tok_fb.get("input") or 0)
+                gem_cr_tok += int(tok_fb.get("cacheRead") or 0)
+                gem_out_tok += int(tok_fb.get("output") or 0)
 
         tok = r.get("tokens") or {}
         in_tok += int(tok.get("input") or 0)
         cr_tok += int(tok.get("cacheRead") or 0)
         out_tok += int(tok.get("output") or 0)
 
-        r_est, is_est_fb, _ = row_theoretical_weekly_info(
-            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-        )
-        if r_est is not None:
-            if is_est_fb:
-                has_fallback_est = True
-            if is_3p:
-                local_est_cw += r_est
-            else:
-                local_est_gw += r_est
+        if touches_gem:
+            g_est, g_fb = row_pool_theoretical_weekly_info(
+                r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
+            if g_est is not None:
+                local_est_gw += g_est
+                if g_fb:
+                    has_fallback_est_gw = True
+        if touches_cg:
+            c_est, c_fb = row_pool_theoretical_weekly_info(
+                r, weekly_rates, "claude_gpt", rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
+            if c_est is not None:
+                local_est_cw += c_est
+                if c_fb:
+                    has_fallback_est_cw = True
 
         valid_items.append((start_dt, end_dt, r))
 
@@ -2479,7 +2897,7 @@ def summarize_period(
         valid_items,
         "gemini_weekly",
         weekly_rates,
-        model_filter=lambda r: not is_third_party_model(r.get("model")),
+        model_filter=lambda r: row_touches_pool(r, "gemini"),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
         rate_schedules=rate_schedules,
@@ -2488,7 +2906,7 @@ def summarize_period(
         valid_items,
         "claude_gpt_weekly",
         weekly_rates,
-        model_filter=lambda r: is_third_party_model(r.get("model")),
+        model_filter=lambda r: row_touches_pool(r, "claude_gpt"),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
         rate_schedules=rate_schedules,
@@ -2497,14 +2915,24 @@ def summarize_period(
     return {
         "turns": turns,
         "steps": steps,
+        "gem_turns": gem_turns,
+        "gem_steps": gem_steps,
         "cg_turns": cg_turns,
         "cg_steps": cg_steps,
         "in_tok": in_tok,
         "cr_tok": cr_tok,
         "out_tok": out_tok,
+        "gem_in_tok": gem_in_tok,
+        "gem_cr_tok": gem_cr_tok,
+        "gem_out_tok": gem_out_tok,
+        "cg_in_tok": cg_in_tok,
+        "cg_cr_tok": cg_cr_tok,
+        "cg_out_tok": cg_out_tok,
         "local_est_gw": local_est_gw,
         "local_est_cw": local_est_cw,
-        "has_fallback_est": has_fallback_est,
+        "has_fallback_est": has_fallback_est_gw,
+        "has_fallback_est_gw": has_fallback_est_gw,
+        "has_fallback_est_cw": has_fallback_est_cw,
         "active_gw": active_gw,
         "span_gw": span_gw,
         "active_cw": active_cw,
@@ -2549,7 +2977,7 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
                     m_k, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
                 )
                 if step_rate is not None:
-                    gm["est_gw"] += eq_input_1m(tok_m) * step_rate
+                    gm["est_gw"] += eq_input_1m(tok_m, m_k) * step_rate
             continue
 
         g = by_model.setdefault(
@@ -2575,14 +3003,14 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
             hook_m, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
         )
         if turn_rate is not None:
-            g["est_gw"] += eq_input_1m(tok) * turn_rate
+            g["est_gw"] += eq_input_1m(tok, hook_m) * turn_rate
 
     if not by_model:
         return
 
     model_col_w = min(36, max(24, max(disp_width(m) for m in by_model.keys())))
     ver_note = f" | 缓存命中仅统计 v{cur_ver}" if cur_ver else ""
-    print(f"\n=== 模型单价校准与累计消耗 (权重 In:Cache:Out = 1 : 0.05 : 5{ver_note}) ===")
+    print(f"\n=== 模型单价校准与累计消耗 (权重 In:Cache:Out = Gem 1:0.05:5 / 3P 1:0.04:4{ver_note}) ===")
     hdr = (
         f"{pad_r('模型', model_col_w)} | {pad_l('轮/步', 8)} | {pad_l('未缓存 In', 9)} | "
         f"{pad_l('缓存 Cache (命中率)', 19)} | {pad_l('输出 Out', 8)} | "
@@ -2599,6 +3027,7 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
     tot_cur_in = 0
     tot_cur_cr = 0
     tot_gw = 0.0
+    tot_cw = 0.0
 
     for m in sorted(by_model.keys()):
         g = by_model[m]
@@ -2635,7 +3064,9 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
 
         if w_rate is not None and (tot_prompt + g["out"]) > 0:
             m_gw = g["est_gw"]
-            if not is_third_party_model(m):
+            if is_third_party_model(m):
+                tot_cw += m_gw
+            else:
                 tot_gw += m_gw
             est_gw = f"{m_gw:10.4f}%*" if is_est_fb else f"{m_gw:11.4f}%"
         else:
@@ -2659,18 +3090,40 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
     else:
         all_cache_str = "-"
     all_ts = f"{tot_turns}/{tot_steps}"
-    print(
-        f"{pad_r('合计 (账本本机总计)', model_col_w)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
-        f"{pad_l(all_cache_str, 19)} | {pad_l(fmt_tok(tot_out), 8)} | "
-        f"{pad_l('-', 16)} | {pad_l(f'{tot_gw:11.4f}%', 12)}"
-    )
+    if tot_cw > 1e-6:
+        print(
+            f"{pad_r('合计 (全部Token | Gemini池)', model_col_w)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
+            f"{pad_l(all_cache_str, 19)} | {pad_l(fmt_tok(tot_out), 8)} | "
+            f"{pad_l('-', 16)} | {pad_l(f'{tot_gw:11.4f}%', 12)}"
+        )
+        print(
+            f"{pad_r('  └─ Claude/GPT 池理论合计', model_col_w)} | {pad_l('-', 8)} | {pad_l('-', 9)} | "
+            f"{pad_l('-', 19)} | {pad_l('-', 8)} | "
+            f"{pad_l('-', 16)} | {pad_l(f'{tot_cw:11.4f}%', 12)}"
+        )
+    else:
+        print(
+            f"{pad_r('合计 (账本本机总计)', model_col_w)} | {pad_l(all_ts, 8)} | {pad_l(fmt_tok(tot_in), 9)} | "
+            f"{pad_l(all_cache_str, 19)} | {pad_l(fmt_tok(tot_out), 8)} | "
+            f"{pad_l('-', 16)} | {pad_l(f'{tot_gw:11.4f}%', 12)}"
+        )
+
+
+def _effective_row_model(r):
+    by_m = split_turn_steps_by_model(r)
+    if by_m and len(by_m) == 1:
+        return next(iter(by_m.keys()))
+    return str(r.get("model") or "auto")
 
 
 def build_recent_display_items(rows, expand_subagents):
     """Collapse consecutive subagent waves within 60s into a single summary row."""
     items = []
     for idx, r in enumerate(rows):
-        is_sub = (r.get("terminationReason") == "TERMINAL_STEP_TYPE") and (r.get("status") == "ok")
+        by_m = split_turn_steps_by_model(r)
+        is_mixed = bool(by_m and len(by_m) >= 2)
+        is_sub = (not is_mixed) and (r.get("terminationReason") == "TERMINAL_STEP_TYPE") and (r.get("status") == "ok")
+        eff_model = _effective_row_model(r)
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep
 
@@ -2680,7 +3133,7 @@ def build_recent_display_items(rows, expand_subagents):
             and items
             and items[-1]["is_wave_candidate"]
             and items[-1]["workspace"] == (r.get("workspace") or "-")
-            and items[-1]["model"] == str(r.get("model") or "auto")
+            and items[-1]["model"] == eff_model
             and (float(s_ep) - items[-1]["max_e_ep"]) <= 60.0
         ):
             grp = items[-1]
@@ -2693,7 +3146,7 @@ def build_recent_display_items(rows, expand_subagents):
                 {
                     "is_wave_candidate": is_sub,
                     "workspace": r.get("workspace") or "-",
-                    "model": str(r.get("model") or "auto"),
+                    "model": eff_model,
                     "min_s_ep": float(s_ep),
                     "max_e_ep": float(e_ep),
                     "endIso": r.get("endIso") or "",
@@ -2744,7 +3197,7 @@ def compute_display_item_metrics(
             at_ts=item.get("min_s_ep"),
             rate_schedules=rate_schedules,
         )
-        eq_m = (W_INPUT * in_t + W_CACHE * cr_t + W_OUTPUT * out_t) / 1_000_000.0
+        eq_m = eq_input_1m({"input": in_t, "cacheRead": cr_t, "output": out_t}, m_full)
         if billed > 0 and w_rate is not None:
             est_val = eq_m * w_rate
             est_estimated = is_est_fb
@@ -2758,7 +3211,9 @@ def compute_display_item_metrics(
         by_m = split_turn_steps_by_model(r)
         st = r.get("status") or "ok"
         flags = []
-        if by_m and len(by_m) >= 2:
+        if by_m and len(by_m) == 1:
+            m_disp = short_model(next(iter(by_m.keys())))[:18]
+        elif by_m and len(by_m) >= 2:
             if set(by_m.keys()) == {"gemini-pro-orchestrator", "gemini-flash-worker-agy"}:
                 m_disp = "pro+flash-worker"[:18]
                 flags.append(f"含Pro规划({by_m['gemini-pro-orchestrator']['count']}步)")
@@ -2918,6 +3373,10 @@ def detect_quota_week_start(rows, fallback_dt, monitor_rows=None, pool_key="gemi
 
         clean_rows = agy_monitor.clean_monitor_timeline(monitor_rows)
 
+    cand = None
+    active_res_ep = None
+    search_slice = []
+    prev_win_last_dt = None
     if clean_rows:
         last_win_reset_idx = -1
         last_win_reset_dt = None
@@ -2926,27 +3385,68 @@ def detect_quota_week_start(rows, fallback_dt, monitor_rows=None, pool_key="gemi
                 last_win_reset_idx = i
                 last_win_reset_dt = parse_local_naive(c.get("iso"))
 
+        if last_win_reset_idx > 0:
+            prev_win_last_dt = parse_local_naive(clean_rows[last_win_reset_idx - 1].get("iso"))
         search_slice = clean_rows[last_win_reset_idx:] if last_win_reset_idx >= 0 else clean_rows
         for c in reversed(search_slice):
             res_s = (c.get("resets") or {}).get(mon_key)
             reset_dt = parse_local_naive(res_s)
             if reset_dt is not None:
-                return reset_dt - timedelta(days=7)
+                cand = reset_dt - timedelta(days=7)
+                active_res_ep = parse_iso_epoch(res_s)
+                break
 
-        if last_win_reset_dt is not None:
+        if cand is None and last_win_reset_dt is not None:
             return last_win_reset_dt
 
-    best_reset_dt = None
-    for r in reversed(rows or []):
-        pw = (r.get("pools") or {}).get(pool_key) or {}
-        reset_dt = parse_local_naive(pw.get("resetsAt"))
-        if reset_dt is not None:
-            best_reset_dt = reset_dt
-            break
+    if cand is None:
+        for r in reversed(rows or []):
+            pw = (r.get("pools") or {}).get(pool_key) or {}
+            res_s = pw.get("resetsAt")
+            reset_dt = parse_local_naive(res_s)
+            if reset_dt is not None:
+                cand = reset_dt - timedelta(days=7)
+                active_res_ep = parse_iso_epoch(res_s)
+                break
 
-    if best_reset_dt is not None:
-        return best_reset_dt - timedelta(days=7)
-    return fallback_dt
+    if cand is None:
+        return fallback_dt
+
+    # Guard against backend resetsAt clock lead/quantization (typically 5-60s):
+    # if the earliest monitor tick or ledger turn carrying this weekly epoch starts
+    # slightly before `resetsAt - 7d` (within 300s), pull the week start back so the
+    # first spend of the new week is not clipped out.
+    if active_res_ep is not None:
+        anchor_cand = cand
+        if search_slice:
+            for i, c in enumerate(search_slice):
+                r_ep = parse_iso_epoch((c.get("resets") or {}).get(mon_key))
+                if r_ep is not None and abs(r_ep - active_res_ep) <= 120.0:
+                    first_dt = parse_local_naive(c.get("iso"))
+                    if first_dt is not None:
+                        lead_sec = (anchor_cand - first_dt).total_seconds()
+                        if 0.0 < lead_sec <= 300.0:
+                            cand = min(cand, first_dt)
+                            if i > 0 and float(search_slice[i - 1].get(mon_key) or 0.0) <= 1e-6:
+                                prev_dt = parse_local_naive(search_slice[i - 1].get("iso"))
+                                if prev_dt is not None:
+                                    cand = min(cand, max(prev_dt, first_dt - timedelta(seconds=90)))
+                    break
+        for r in rows or []:
+            pw = (r.get("pools") or {}).get(pool_key) or {}
+            r_ep = parse_iso_epoch(pw.get("resetsAt"))
+            if r_ep is not None and abs(r_ep - active_res_ep) <= 120.0:
+                ref_iso = r.get("endIso") if (pw.get("reset") or pw.get("_mid_reset")) else (r.get("startIso") or r.get("endIso"))
+                ref_dt = parse_local_naive(ref_iso)
+                if ref_dt is not None:
+                    lead_sec = (anchor_cand - ref_dt).total_seconds()
+                    if 0.0 < lead_sec <= 300.0:
+                        cand = min(cand, ref_dt)
+        if prev_win_last_dt is not None:
+            min_allowed = prev_win_last_dt + timedelta(seconds=1)
+            if cand < min_allowed:
+                cand = min_allowed
+    return cand
 
 
 def apply_local_token_correction(
@@ -3099,14 +3599,14 @@ def apply_local_token_correction(
                 ):
                     local_since = sum(
                         float(
-                            row_theoretical_weekly(
-                                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                            row_pool_theoretical_weekly(
+                                r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
                             )
                             or 0.0
                         )
                         for r in (ledger_rows or [])
                         if r.get("status") != "long_gap"
-                        and not is_third_party_model(r.get("model"))
+                        and row_touches_pool(r, "gemini")
                         and float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0) > t_pre
                     )
                     stripped_tail = max(gw_before, float(seg[-1]["gw"]) - pre_strip)
@@ -3156,14 +3656,14 @@ def apply_local_token_correction(
                 t_pre = float(seg[p_start - 1]["ts"])
                 local_since = sum(
                     float(
-                        row_theoretical_weekly(
-                            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                        row_pool_theoretical_weekly(
+                            r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
                         )
                         or 0.0
                     )
                     for r in (ledger_rows or [])
                     if r.get("status") != "long_gap"
-                    and not is_third_party_model(r.get("model"))
+                    and row_touches_pool(r, "gemini")
                     and float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0) > t_pre
                 )
                 if (
@@ -3244,12 +3744,12 @@ def apply_local_token_correction(
 
     gem_turns = []
     for r in ledger_rows or []:
-        if r.get("status") == "long_gap" or is_third_party_model(r.get("model")):
+        if r.get("status") == "long_gap" or not row_touches_pool(r, "gemini"):
             continue
         s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0)
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
-        est = row_theoretical_weekly(
-            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        est = row_pool_theoretical_weekly(
+            r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
         )
         if e_ep > 0.0 and est is not None and est > 0.0:
             gem_turns.append((s_ep, e_ep, float(est)))
@@ -3467,7 +3967,9 @@ def reconcile_shared_pools(
         "coveragePartial": coverage_partial,
         "coverageSinceIso": eff_since_dt.strftime("%Y-%m-%d %H:%M"),
         "hasMonitor": has_mon,
-        "hasFallbackEst": bool(period_sum["has_fallback_est"]),
+        "hasFallbackEst": bool(period_sum.get("has_fallback_est_gw", period_sum["has_fallback_est"])),
+        "hasFallbackEstGw": bool(period_sum.get("has_fallback_est_gw", period_sum["has_fallback_est"])),
+        "hasFallbackEstCw": bool(period_sum.get("has_fallback_est_cw", False)),
         "period": period_sum,
         "gemini": _build_one("gw", "gemini_weekly", period_sum["local_est_gw"], period_sum["span_gw"]),
         "claude_gpt": _build_one("cw", "claude_gpt_weekly", period_sum["local_est_cw"], period_sum["span_cw"]),
@@ -3484,8 +3986,8 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg, live_info=None):
     print(hdr)
     print("-" * disp_width(hdr))
     for label, d, fb in (
-        ("Gemini 周", rec_gem["gemini"], rec_gem["hasFallbackEst"]),
-        ("Claude/GPT 周", rec_cg["claude_gpt"], False),
+        ("Gemini 周", rec_gem["gemini"], rec_gem.get("hasFallbackEstGw", rec_gem["hasFallbackEst"])),
+        ("Claude/GPT 周", rec_cg["claude_gpt"], rec_cg.get("hasFallbackEstCw", False)),
     ):
         est_s = f"{d['localEst']:8.4f}%*" if fb else f"{d['localEst']:9.4f}%"
         tot_s = f"{d['poolTotal']:.4f}%"
@@ -3504,11 +4006,23 @@ def print_shared_pool_reconciliation(rec_gem, rec_cg, live_info=None):
     if float(gem.get("pendingPreReservation") or 0.0) > 0.05:
         notes.append(f"当前尾部含未结算预扣约 {gem['pendingPreReservation']:.2f}%（已按 Token 暂扣除）")
     if rec_gem.get("coveragePartial") and rec_gem.get("coverageSinceIso"):
-        notes.append(f"监控覆盖自 {rec_gem['coverageSinceIso']} 起，共享池分账已按同区间对齐")
-    if live_info and live_info.get("steps", 0) > 0 and float(live_info.get("estGw") or 0.0) > 0.0:
-        notes.append(
-            f"含进行中/待入账并发会话 -{live_info['estGw']:.4f}%（{live_info['steps']} 步，已实时归入本机）"
-        )
+        notes.append(f"Gemini 监控覆盖自 {rec_gem['coverageSinceIso']} 起，共享池分账已按同区间对齐")
+    if (
+        rec_cg is not rec_gem
+        and rec_cg.get("coveragePartial")
+        and rec_cg.get("coverageSinceIso")
+    ):
+        notes.append(f"Claude/GPT 监控覆盖自 {rec_cg['coverageSinceIso']} 起，共享池分账已按同区间对齐")
+    if live_info and live_info.get("steps", 0) > 0:
+        live_parts = []
+        if float(live_info.get("estGw") or 0.0) > 0.0:
+            live_parts.append(f"Gem -{live_info['estGw']:.4f}%")
+        if float(live_info.get("estCw") or 0.0) > 0.0:
+            live_parts.append(f"C/G -{live_info['estCw']:.4f}%")
+        if live_parts:
+            notes.append(
+                f"含进行中/待入账并发会话 {' / '.join(live_parts)}（{live_info['steps']} 步，已实时归入本机）"
+            )
     if notes:
         print("* 对账修正：" + "；".join(notes) + "。")
 
@@ -3928,6 +4442,19 @@ def main():
     base_clean = agy_monitor.clean_monitor_timeline(monitor_rows) if monitor_rows else None
     annotate_pool_anomalies(rows)
     overlapping, all_clusters = build_overlap_clusters(rows)
+
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    days7_start = now - timedelta(days=7)
+    quota_wk_start = detect_quota_week_start(
+        rows, days7_start, monitor_rows=monitor_rows, pool_key="gemini_weekly", clean_rows=base_clean
+    )
+    cg_wk_start = detect_quota_week_start(
+        rows, days7_start, monitor_rows=monitor_rows, pool_key="claude_gpt_weekly", clean_rows=base_clean
+    )
+    live_cutoff = min(quota_wk_start, cg_wk_start).timestamp()
+    live_rows = collect_live_unrecorded_turns(rows, live_cutoff)
+
     gem_ratio, gem_n, gem_cal = estimate_five_h_ratio(
         rows, monitor_rows=monitor_rows, pool="gemini", clean_rows=base_clean
     )
@@ -3940,63 +4467,88 @@ def main():
         clean_rows=base_clean,
         gem_ratio=gem_ratio,
         return_schedules=True,
+        extra_overlap_rows=live_rows,
     )
 
     if not args.live:
         print_last_snapshot_banner(rows)
 
-    now = datetime.now()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    days7_start = now - timedelta(days=7)
-    quota_wk_start = detect_quota_week_start(
-        rows, days7_start, monitor_rows=monitor_rows, pool_key="gemini_weekly", clean_rows=base_clean
+    s_today = summarize_period(
+        rows,
+        today_start,
+        weekly_rates,
+        five_h_to_weekly=five_h_to_w,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
-    cg_wk_start = detect_quota_week_start(
-        rows, days7_start, monitor_rows=monitor_rows, pool_key="claude_gpt_weekly", clean_rows=base_clean
+    s_gem_wk = summarize_period(
+        rows,
+        quota_wk_start,
+        weekly_rates,
+        five_h_to_weekly=five_h_to_w,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
     )
-
-    periods = [
-        ("今日 (Today)", today_start),
-        ("当前周 (Current Wk)", quota_wk_start),
-    ]
+    s_cg_wk = (
+        s_gem_wk
+        if cg_wk_start == quota_wk_start
+        else summarize_period(
+            rows,
+            cg_wk_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
+    )
 
     hdr = (
-        f"{pad_r('统计周期', 20)} | {pad_l('轮/步', 7)} | "
+        f"{pad_r('统计周期 (按池拆分)', 24)} | {pad_l('轮/步', 9)} | "
         f"{pad_l('本机 Token (In/Cache/Out)', 25)} | "
         f"{pad_l('本机理论', 10)} | {pad_l('对话实测', 10)} | {pad_l('全池总增', 10)}"
     )
     print("\n" + hdr)
     print("-" * disp_width(hdr))
 
-    total_long_gaps = 0
-    total_false_resets = 0
-    has_fb_any = False
-    for label, dt_start in periods:
-        s = summarize_period(
-            rows,
-            dt_start,
-            weekly_rates,
-            five_h_to_weekly=five_h_to_w,
-            rate_preset=rate_preset,
-            rate_schedules=rate_schedules,
-        )
-        if label == "当前周 (Current Wk)":
-            total_long_gaps = s["long_gap_count"]
-            total_false_resets = s["false_reset_count"]
-        if s.get("has_fallback_est"):
-            has_fb_any = True
+    total_long_gaps = s_gem_wk["long_gap_count"]
+    total_false_resets = s_gem_wk["false_reset_count"]
+    has_fb_any = bool(
+        s_today.get("has_fallback_est_gw")
+        or s_today.get("has_fallback_est_cw")
+        or s_gem_wk.get("has_fallback_est_gw")
+        or s_cg_wk.get("has_fallback_est_cw")
+    )
 
-        has_tok = (s["in_tok"] + s["cr_tok"] + s["out_tok"]) > 0
-        tok_str = f"{fmt_tok(s['in_tok'])}/{fmt_tok(s['cr_tok'])}/{fmt_tok(s['out_tok'])}" if has_tok else "-"
+    summary_rows = [("今日 Gemini", s_today, "gemini")]
+    if s_today["cg_turns"] > 0 or s_today["span_cw"] > 1e-6 or s_today["active_cw"] > 1e-6:
+        summary_rows.append(("今日 Claude/GPT", s_today, "claude_gpt"))
+    summary_rows.append(("当前周 Gemini", s_gem_wk, "gemini"))
+    if s_cg_wk["cg_turns"] > 0 or s_cg_wk["span_cw"] > 1e-6 or s_cg_wk["active_cw"] > 1e-6:
+        summary_rows.append(("当前周 Claude/GPT", s_cg_wk, "claude_gpt"))
+
+    for label, s, pool_kind in summary_rows:
+        if pool_kind == "claude_gpt":
+            p_turns, p_steps = s["cg_turns"], s["cg_steps"]
+            p_in, p_cr, p_out = s["cg_in_tok"], s["cg_cr_tok"], s["cg_out_tok"]
+            p_est, p_fb = s["local_est_cw"], bool(s.get("has_fallback_est_cw"))
+            p_act, p_spn = s["active_cw"], s["span_cw"]
+        else:
+            p_turns, p_steps = s["gem_turns"], s["gem_steps"]
+            p_in, p_cr, p_out = s["gem_in_tok"], s["gem_cr_tok"], s["gem_out_tok"]
+            p_est, p_fb = s["local_est_gw"], bool(s.get("has_fallback_est_gw"))
+            p_act, p_spn = s["active_gw"], s["span_gw"]
+
+        has_tok = (p_in + p_cr + p_out) > 0
+        tok_str = f"{fmt_tok(p_in)}/{fmt_tok(p_cr)}/{fmt_tok(p_out)}" if has_tok else "-"
         if has_tok:
-            est_str = f"{s['local_est_gw']:8.4f}%*" if s.get("has_fallback_est") else f"{s['local_est_gw']:9.4f}%"
+            est_str = f"{p_est:8.4f}%*" if p_fb else f"{p_est:9.4f}%"
         else:
             est_str = "-"
-        ts_str = f"{s['turns']}/{s['steps']}"
-        act_str = f"{s['active_gw']:9.4f}%"
-        spn_str = f"{s['span_gw']:9.4f}%"
+        ts_str = f"{p_turns}/{p_steps}"
+        act_str = f"{p_act:9.4f}%"
+        spn_str = f"{p_spn:9.4f}%"
         print(
-            f"{pad_r(label, 20)} | {pad_l(ts_str, 7)} | "
+            f"{pad_r(label, 24)} | {pad_l(ts_str, 9)} | "
             f"{pad_l(tok_str, 25)} | "
             f"{pad_l(est_str, 10)} | {pad_l(act_str, 10)} | {pad_l(spn_str, 10)}"
         )
@@ -4022,19 +4574,22 @@ def main():
         print("* 注：" + "；".join(notes) + "。")
 
     if monitor_rows:
-        live_cutoff = min(quota_wk_start, cg_wk_start).timestamp()
-        live_rows = collect_live_unrecorded_turns(rows, live_cutoff)
         attr_rows = rows + live_rows
         live_est_gw = 0.0
+        live_est_cw = 0.0
         live_steps = 0
         for lr in live_rows:
             live_steps += int((lr.get("tokens") or {}).get("billedSteps") or 0)
-            if not is_third_party_model(lr.get("model")):
-                est_v = row_theoretical_weekly(
-                    lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-                )
-                if est_v:
-                    live_est_gw += float(est_v)
+            est_g = row_pool_theoretical_weekly(
+                lr, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
+            if est_g:
+                live_est_gw += float(est_g)
+            est_c = row_pool_theoretical_weekly(
+                lr, weekly_rates, "claude_gpt", rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
+            if est_c:
+                live_est_cw += float(est_c)
 
         raw_clean = (
             base_clean
@@ -4081,7 +4636,7 @@ def main():
         print_shared_pool_reconciliation(
             rec_gem,
             rec_cg,
-            live_info={"steps": live_steps, "estGw": live_est_gw},
+            live_info={"steps": live_steps, "estGw": live_est_gw, "estCw": live_est_cw},
         )
 
     print_model_table(
@@ -4105,7 +4660,7 @@ def main():
     if args.steps > 0:
         print_step_details(rows, args.steps)
 
-    missing_tok = sum(1 for r in rows if not (r.get("tokens") or {}).get("billedSteps"))
+    missing_tok = sum(1 for r in rows if is_missing_tokens_row(r))
     if missing_tok > 0:
         print(f"\n提示：账本中有 {missing_tok} 条旧记录尚未绑定本地 Token，可执行 `agy-usage --backfill` 回填。")
 

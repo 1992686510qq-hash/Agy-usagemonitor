@@ -36,7 +36,7 @@ def _fallback_file_lock(lock_path, timeout_sec=5.0):
 file_lock = getattr(_common, "file_lock", _fallback_file_lock)
 repair_mojibake_text = getattr(_common, "repair_mojibake_text", lambda s: "" if s is None else str(s))
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -517,7 +517,10 @@ def _parse_transcript_for_cache(conv_id, tp, model_idx_map, models_list, tool_id
     except Exception:
         return None
 
-    # Backfill empty model on CHECKPOINT / ERROR steps using neighbor model
+    # Backfill empty model on CHECKPOINT / ERROR steps safely:
+    # unlabeled CHECKPOINT steps are platform compaction summaries that never bill the
+    # Claude/GPT 3P pool, so route them through `_resolve_checkpoint_model_in_sequence`.
+    explicit_models = [st[2] for st in raw_steps]
     first_nonempty_model = ""
     for st in raw_steps:
         if st[2]:
@@ -526,10 +529,13 @@ def _parse_transcript_for_cache(conv_id, tp, model_idx_map, models_list, tool_id
 
     last_m = first_nonempty_model
     compact_steps = []
-    for st in raw_steps:
+    for idx, st in enumerate(raw_steps):
         m_str = st[2]
         if m_str:
             last_m = m_str
+        elif st[6] & 1:
+            resolved = agy_usage._resolve_checkpoint_model_in_sequence(explicit_models, idx)
+            m_str = "" if resolved == "auto" else resolved
         else:
             m_str = last_m
         compact_steps.append([
@@ -676,6 +682,7 @@ def _get_calibration_context(ledger_rows=None):
             cg_ratio, cg_n, cg_cal = agy_usage.estimate_five_h_ratio(
                 rows, monitor_rows=mon_rows, pool="claude_gpt", clean_rows=base_clean
             )
+            live_rows = agy_usage.collect_live_unrecorded_turns(rows, time.time() - 8.0 * 86400.0)
             weekly_rates, model_samples, rate_schedules = agy_usage.calibrate_weekly_model_rates(
                 rows,
                 overlapping,
@@ -684,6 +691,7 @@ def _get_calibration_context(ledger_rows=None):
                 clean_rows=base_clean,
                 gem_ratio=gem_ratio,
                 return_schedules=True,
+                extra_overlap_rows=live_rows,
             )
         else:
             gem_ratio, gem_n, gem_cal = agy_usage.estimate_five_h_ratio(
@@ -873,7 +881,7 @@ def _evaluate_node_steps(entry_rec, models_list, tools_list, cal, cutoff_ts, las
         if flags & 2:
             error_steps += 1
 
-        eq_1m = agy_usage.eq_input_1m({"input": s_in, "cacheRead": s_cr, "output": s_out})
+        eq_1m = agy_usage.eq_input_1m({"input": s_in, "cacheRead": s_cr, "output": s_out}, m_label)
         eq_1m_sum += eq_1m
 
         w_rate, is_est, src_m = agy_usage.resolve_model_rate(

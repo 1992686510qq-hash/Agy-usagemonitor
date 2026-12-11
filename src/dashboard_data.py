@@ -165,12 +165,7 @@ def _build_model_rows(
                     m_k, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
                 )
                 if w_step is not None:
-                    eq_step = (
-                        agy_usage.W_INPUT * tok_m["input"]
-                        + agy_usage.W_CACHE * tok_m["cacheRead"]
-                        + agy_usage.W_OUTPUT * tok_m["output"]
-                    ) / 1_000_000.0
-                    gm["est_gw"] += eq_step * w_step
+                    gm["est_gw"] += agy_usage.eq_input_1m(tok_m, m_k) * w_step
             continue
 
         g = by_model.setdefault(
@@ -198,12 +193,7 @@ def _build_model_rows(
             hook_m, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
         )
         if w_turn is not None:
-            eq_turn = (
-                agy_usage.W_INPUT * in_t
-                + agy_usage.W_CACHE * cr_t
-                + agy_usage.W_OUTPUT * out_t
-            ) / 1_000_000.0
-            g["est_gw"] += eq_turn * w_turn
+            g["est_gw"] += agy_usage.eq_input_1m(tok, hook_m) * w_turn
 
     out = []
     tot_est_all = 0.0
@@ -418,15 +408,16 @@ def _build_attribution_buckets(
         b = bmap.get(key_fn(end_dt))
         if not b:
             continue
-        est_v = agy_usage.row_theoretical_weekly(
-            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        est_gw = agy_usage.row_pool_theoretical_weekly(
+            r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if est_v is None:
-            continue
-        if agy_usage.is_third_party_model(r.get("model")):
-            b["cwLocal"] += est_v
-        else:
-            b["gwLocal"] += est_v
+        if est_gw:
+            b["gwLocal"] += est_gw
+        est_cw = agy_usage.row_pool_theoretical_weekly(
+            r, weekly_rates, "claude_gpt", rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        if est_cw:
+            b["cwLocal"] += est_cw
 
     n_clean = len(clean_rows or [])
     for idx, c in enumerate(clean_rows or []):
@@ -537,14 +528,14 @@ def _build_external_bursts(
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
         if e_ep <= 0:
             continue
-        if agy_usage.is_third_party_model(r.get("model")):
+        if agy_usage.row_touches_pool(r, "claude_gpt"):
             cg_intervals.append((s_ep - 60.0, e_ep + 120.0))
-        else:
-            est = agy_usage.row_theoretical_weekly(
-                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        if agy_usage.row_touches_pool(r, "gemini"):
+            est = agy_usage.row_pool_theoretical_weekly(
+                r, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
             )
             if est is None:
-                obs_v, _ = agy_usage.turn_measured_weekly_delta(r, five_h_to_weekly=five_h_to_w)
+                obs_v, _ = agy_usage._measured_gw_delta(r, five_h_to_weekly=five_h_to_w)
                 est = float(obs_v or 0.0)
             gem_turns.append((s_ep, e_ep, float(est)))
 
@@ -933,7 +924,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             rate_preset=rate_preset,
             rate_schedules=rate_schedules,
         )
-        missing_tok = sum(1 for r in ledger_rows if not (r.get("tokens") or {}).get("billedSteps"))
+        missing_tok = sum(1 for r in ledger_rows if agy_usage.is_missing_tokens_row(r))
     else:
         today_sum = {
             "turns": 0, "steps": 0, "cg_turns": 0, "cg_steps": 0,
@@ -1073,14 +1064,16 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             continue
         live_convs_wk.add(lr.get("conversationUuid") or lr.get("conversationId") or "")
         live_steps_wk += int((lr.get("tokens") or {}).get("billedSteps") or 0)
-        est_v = agy_usage.row_theoretical_weekly(
-            lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        est_gw = agy_usage.row_pool_theoretical_weekly(
+            lr, weekly_rates, "gemini", rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if est_v is not None:
-            if agy_usage.is_third_party_model(lr.get("model")):
-                live_est_cw += float(est_v)
-            else:
-                live_est_gw += float(est_v)
+        if est_gw:
+            live_est_gw += float(est_gw)
+        est_cw = agy_usage.row_pool_theoretical_weekly(
+            lr, weekly_rates, "claude_gpt", rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        if est_cw:
+            live_est_cw += float(est_cw)
 
     uncal_tok_win = 0
     for ar in attr_rows:

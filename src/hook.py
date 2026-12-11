@@ -17,7 +17,7 @@ SRC_DIR = os.path.dirname(os.path.realpath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from common import detect_antigravity_app_version, fetch_quota_best, file_lock, parse_iso_epoch
+from common import atomic_write_text, detect_antigravity_app_version, fetch_quota_best, file_lock, parse_iso_epoch
 from paths import ACTIVE_DIR, BRAIN_DIR, DATA_DIR, LEDGER_PATH
 
 # Turns longer than 15 minutes with >5 min avg step likely involved sleep / hibernate
@@ -289,8 +289,7 @@ def handle_pre_invocation(payload):
                     existing["modelName"] = payload.get("modelName")
                 if tp and not existing.get("transcriptPath"):
                     existing["transcriptPath"] = tp
-                with open(active_file, "w", encoding="utf-8") as f:
-                    json.dump(existing, f, ensure_ascii=False)
+                atomic_write_text(active_file, json.dumps(existing, ensure_ascii=False))
                 return
         except Exception:
             pass
@@ -318,8 +317,7 @@ def handle_pre_invocation(payload):
         "invocations": 1,
         "startQuota": snap,
     }
-    with open(active_file, "w", encoding="utf-8") as f:
-        json.dump(record, f, ensure_ascii=False)
+    atomic_write_text(active_file, json.dumps(record, ensure_ascii=False))
 
 
 def compute_pool_delta(start_pool, end_pool):
