@@ -329,14 +329,23 @@ def resolve_model_rate(model_name, weekly_rates, rate_preset="none", at_ts=None,
     return rate_val, is_est, src_m
 
 
+def _effective_step_models(by_m):
+    """Strip placeholder `auto` entries (e.g. unlabeled CHECKPOINT) when real models coexist."""
+    if not by_m:
+        return by_m
+    real = {k: v for k, v in by_m.items() if k and k != "auto"}
+    return real if real else by_m
+
+
 def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none", rate_schedules=None):
     """Return `(theoretical_weekly_pct, is_estimated, source_model)` for a ledger turn."""
     at_ts = _turn_epoch(r) if rate_schedules else None
     by_m = split_turn_steps_by_model(r)
     if by_m:
+        eff_by_m = _effective_step_models(by_m)
         total_val = 0.0
         any_est = False
-        for m_i, tok_m in by_m.items():
+        for m_i, tok_m in eff_by_m.items():
             w_rate, is_est, _ = resolve_model_rate(
                 m_i, weekly_rates, rate_preset=rate_preset, at_ts=at_ts, rate_schedules=rate_schedules
             )
@@ -344,7 +353,7 @@ def row_theoretical_weekly_info(r, weekly_rates, rate_preset="none", rate_schedu
                 return None, False, ""
             total_val += eq_input_1m(tok_m, m_i) * w_rate
             any_est = any_est or is_est
-        keys_set = set(by_m.keys())
+        keys_set = set(eff_by_m.keys())
         src = (
             "pro+flash"
             if keys_set == {"gemini-pro-orchestrator", "gemini-flash-worker-agy"}
@@ -379,13 +388,14 @@ def _row_pool_model_tokens(r):
 def row_touches_pool(r, pool):
     """True if any (per-step) model in row `r` bills the given pool (`gemini` or `claude_gpt`)."""
     want_3p = pool == "claude_gpt"
-    return any(is_third_party_model(m) == want_3p for m in _row_pool_model_tokens(r))
+    parts = _effective_step_models(_row_pool_model_tokens(r))
+    return any(is_third_party_model(m) == want_3p for m in parts)
 
 
 def row_pool_theoretical_weekly_info(r, weekly_rates, pool, rate_preset="none", rate_schedules=None):
     """Return `(theoretical_weekly_pct_or_None, is_estimated)` of row `r` billed strictly to `pool`."""
     want_3p = pool == "claude_gpt"
-    parts = _row_pool_model_tokens(r)
+    parts = _effective_step_models(_row_pool_model_tokens(r))
     at_ts = _turn_epoch(r) if rate_schedules else None
     total = 0.0
     matched = 0
@@ -1976,7 +1986,7 @@ def _collect_isolated_transcript_golden_samples(
             et = r.get("ts") or parse_iso_epoch(r.get("endIso")) or st
             if st is None or et is None:
                 continue
-            models_in_row = list(_row_pool_model_tokens(r).keys())
+            models_in_row = list(_effective_step_models(_row_pool_model_tokens(r)).keys())
             for is_3p in {is_third_party_model(mk) for mk in models_in_row}:
                 intervals_by_pool[is_3p].append((float(st), float(et), (prefix, i)))
 
@@ -2183,7 +2193,7 @@ def calibrate_weekly_model_rates(
             if st is None or et is None:
                 continue
             st_f, et_f = float(st), float(et)
-            models_in_row = list(_row_pool_model_tokens(r).keys())
+            models_in_row = list(_effective_step_models(_row_pool_model_tokens(r)).keys())
             for p_is_3p in {is_third_party_model(mk) for mk in models_in_row}:
                 pool_intervals[p_is_3p].append((st_f, et_f, (prefix, i)))
 
@@ -2245,6 +2255,8 @@ def calibrate_weekly_model_rates(
             continue
 
         m = next(iter(by_m.keys())) if (by_m and len(by_m) == 1) else str(r.get("model") or "auto")
+        if not m or m == "auto":
+            continue
         eq1m = eq_input_1m(tok, m)
         if eq1m < 0.003:
             continue
@@ -2347,6 +2359,8 @@ def calibrate_weekly_model_rates(
         if has_mixed or len(row_models) != 1:
             continue
         m = next(iter(row_models))
+        if not m or m == "auto":
+            continue
 
         cluster_eq1m = sum(eq_input_1m(r.get("tokens") or {}, m) for r in cluster_rows)
         if cluster_eq1m < 0.005:
@@ -2363,6 +2377,7 @@ def calibrate_weekly_model_rates(
         epochs_wk = set()
         wk_bad = False
         p5_bad = False
+        any_has_5h = False
         for r in cluster_rows:
             p5 = (r.get("pools") or {}).get(pk5) or {}
             pw = (r.get("pools") or {}).get(pkw) or {}
@@ -2379,6 +2394,8 @@ def calibrate_weekly_model_rates(
             epochs_wk.add(pw.get("_win_epoch", 0))
             sw_list.append(float(pw["start"]))
             ew_list.append(float(pw["end"]))
+            if p5.get("start") is not None or p5.get("end") is not None:
+                any_has_5h = True
             if (
                 p5.get("start") is not None
                 and p5.get("end") is not None
@@ -2405,6 +2422,8 @@ def calibrate_weekly_model_rates(
         c_dw = max(0.0, c_dw)
 
         has_5h = (not p5_bad) and len(epochs_5h) == 1 and len(s5_list) == len(cluster_rows)
+        if (not is_3p_m) and any_has_5h and not has_5h:
+            continue
         if has_5h:
             s_5h, e_5h = min(s5_list), max(e5_list)
             if e_5h >= CEILING_CLAMP_PCT:
@@ -2494,14 +2513,20 @@ def calibrate_weekly_model_rates(
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
         mix_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
 
-        for pool_3p in sorted({is_third_party_model(mk) for mk in by_m_full}):
+        by_m_real = {mk: tm for mk, tm in by_m_full.items() if mk and mk != "auto"}
+        if not by_m_real:
+            continue
+
+        for pool_3p in sorted({is_third_party_model(mk) for mk in by_m_real}):
             if _has_same_pool_overlap(s_ep, e_ep, pool_3p, {("row", idx)}):
                 continue
-            by_m = {mk: tm for mk, tm in by_m_full.items() if is_third_party_model(mk) == pool_3p}
+            by_m = {mk: tm for mk, tm in by_m_real.items() if is_third_party_model(mk) == pool_3p}
             unknown = [mk for mk in by_m if mk not in rates_weekly]
             if len(unknown) != 1:
                 continue
             mu = unknown[0]
+            if not mu or mu == "auto":
+                continue
             eq_u = eq_input_1m(by_m[mu], mu)
             if eq_u < 0.02:
                 continue
@@ -2829,7 +2854,7 @@ def summarize_period(
         if r.get("_any_false_reset"):
             false_reset_count += 1
 
-        parts = _row_pool_model_tokens(r)
+        parts = _effective_step_models(_row_pool_model_tokens(r))
         touches_gem = any(not is_third_party_model(m_i) for m_i in parts)
         touches_cg = any(is_third_party_model(m_i) for m_i in parts)
 
@@ -2841,7 +2866,7 @@ def summarize_period(
         if touches_cg:
             cg_turns += 1
 
-        by_m = split_turn_steps_by_model(r)
+        by_m = _effective_step_models(split_turn_steps_by_model(r))
         if by_m:
             for m_i, tok_m in by_m.items():
                 if is_third_party_model(m_i):
@@ -3110,7 +3135,7 @@ def print_model_table(rows, weekly_rates, model_samples, rate_preset="none", rat
 
 
 def _effective_row_model(r):
-    by_m = split_turn_steps_by_model(r)
+    by_m = _effective_step_models(split_turn_steps_by_model(r))
     if by_m and len(by_m) == 1:
         return next(iter(by_m.keys()))
     return str(r.get("model") or "auto")
@@ -3120,7 +3145,7 @@ def build_recent_display_items(rows, expand_subagents):
     """Collapse consecutive subagent waves within 60s into a single summary row."""
     items = []
     for idx, r in enumerate(rows):
-        by_m = split_turn_steps_by_model(r)
+        by_m = _effective_step_models(split_turn_steps_by_model(r))
         is_mixed = bool(by_m and len(by_m) >= 2)
         is_sub = (not is_mixed) and (r.get("terminationReason") == "TERMINAL_STEP_TYPE") and (r.get("status") == "ok")
         eff_model = _effective_row_model(r)
@@ -3208,7 +3233,7 @@ def compute_display_item_metrics(
     contaminated = False
     if len(grp_rows) == 1:
         abs_idx, r = grp_rows[0]
-        by_m = split_turn_steps_by_model(r)
+        by_m = _effective_step_models(split_turn_steps_by_model(r))
         st = r.get("status") or "ok"
         flags = []
         if by_m and len(by_m) == 1:

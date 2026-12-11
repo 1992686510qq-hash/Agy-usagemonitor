@@ -3105,6 +3105,111 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertGreater(len(big_cl), 0)
         self.assertLess(elapsed, 0.5)
 
+    def test_auto_checkpoint_never_calibrates_or_breaks_display_and_cluster_5h_clamp_dropped(self):
+        base_ts = 1796500000.0
+        r1 = "2026-12-25T12:00:00Z"
+
+        # 1. Pure Claude turn with unlabeled CHECKPOINT + concurrent Gemini movement:
+        #    - MUST NOT calibrate rates_weekly["auto"] in Pass 1 / clusters / Pass 2
+        #    - MUST still render Claude est_str, single Claude m_disp, and cw-only obs_str
+        cg_with_cp = {
+            "ts": base_ts + 30,
+            "startTs": base_ts,
+            "startIso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 30).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "workspace": "alpha-proj",
+            "model": "claude-opus-5-5-high",
+            "invocations": 2,
+            "tokens": {
+                "input": 600_000,
+                "cacheRead": 0,
+                "output": 0,
+                "total": 600_000,
+                "billedSteps": 2,
+                "compactions": 1,
+            },
+            "tokenSteps": [
+                {"step": 1, "at": "", "type": "PLANNER_RESPONSE", "in": 100_000, "cache": 0, "out": 0, "model": "claude-opus-5-5-high"},
+                {"step": 2, "at": "", "type": "CHECKPOINT", "in": 500_000, "cache": 0, "out": 0},
+            ],
+            "pools": {
+                "gemini_5h": {"start": 10.0, "end": 10.40, "delta": 0.40, "reset": False, "resetsAt": r1},
+                "gemini_weekly": {"start": 20.0, "end": 20.10, "delta": 0.10, "reset": False, "resetsAt": r1},
+                "claude_gpt_weekly": {"start": 10.0, "end": 11.00, "delta": 1.00, "reset": False, "resetsAt": r1},
+            },
+        }
+        # Pure "auto" turn in Pass 1 must also never enter rates_weekly
+        auto_only = {
+            "ts": base_ts + 130,
+            "startTs": base_ts + 100,
+            "startIso": datetime.fromtimestamp(base_ts + 100).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 130).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "auto",
+            "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+            "pools": {
+                "gemini_5h": {"start": 10.40, "end": 10.80, "delta": 0.40, "reset": False, "resetsAt": r1},
+                "gemini_weekly": {"start": 20.10, "end": 20.20, "delta": 0.10, "reset": False, "resetsAt": r1},
+            },
+        }
+
+        # 2. Overlapping Gemini dual-pool cluster where gemini_5h hits 100% ceiling (99 -> 100):
+        #    MUST be dropped instead of falling back to weekly_only!
+        cl_a = {
+            "ts": base_ts + 330,
+            "startTs": base_ts + 300,
+            "startIso": datetime.fromtimestamp(base_ts + 300).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 330).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "gemini-4-carbon-high",
+            "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "total": 500_000, "billedSteps": 1},
+            "pools": {
+                "gemini_5h": {"start": 99.0, "end": 100.0, "delta": 1.0, "reset": False, "resetsAt": r1},
+                "gemini_weekly": {"start": 20.0, "end": 22.5, "delta": 2.5, "reset": False, "resetsAt": r1},
+            },
+        }
+        cl_b = {
+            "ts": base_ts + 340,
+            "startTs": base_ts + 310,
+            "startIso": datetime.fromtimestamp(base_ts + 310).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 340).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "gemini-4-carbon-high",
+            "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "total": 500_000, "billedSteps": 1},
+            "pools": {
+                "gemini_5h": {"start": 99.5, "end": 100.0, "delta": 0.5, "reset": False, "resetsAt": r1},
+                "gemini_weekly": {"start": 22.5, "end": 25.0, "delta": 2.5, "reset": False, "resetsAt": r1},
+            },
+        }
+
+        rows = [cg_with_cp, auto_only, cl_a, cl_b]
+        self.agy_usage.annotate_pool_anomalies(rows)
+        ov, cl = self.agy_usage.build_overlap_clusters(rows)
+        rates, _ = self.agy_usage.calibrate_weekly_model_rates(rows, ov, cl, gem_ratio=4.0)
+
+        self.assertNotIn("auto", rates)
+        self.assertNotIn("gemini-4-carbon-high", rates)
+        # Pure Claude + unlabeled CHECKPOINT solves Claude cleanly from non-checkpoint tokens (1.0 / 0.1M = 10.0)
+        self.assertAlmostEqual(rates["claude-opus-5-5-high"], 10.0, places=4)
+
+        # Row touches only claude_gpt (not gemini), displays single Claude model & valid est_str & cw-only obs_str
+        self.assertTrue(self.agy_usage.row_touches_pool(cg_with_cp, "claude_gpt"))
+        self.assertFalse(self.agy_usage.row_touches_pool(cg_with_cp, "gemini"))
+        est_v, _, _ = self.agy_usage.row_theoretical_weekly_info(cg_with_cp, rates)
+        self.assertAlmostEqual(est_v, 1.0, places=4)
+        obs_v, obs_kind = self.agy_usage.turn_measured_weekly_delta(cg_with_cp)
+        self.assertEqual(obs_kind, "ok")
+        self.assertAlmostEqual(obs_v, 1.0, places=4)
+
+        items = self.agy_usage.build_recent_display_items([cg_with_cp], expand_subagents=False)
+        met = self.agy_usage.compute_display_item_metrics(items[0], set(), rates)
+        self.assertNotIn("auto", met["m_disp"])
+        self.assertNotIn("混合", met["st_label"])
+        self.assertIn("含压缩", met["st_label"])
+        self.assertIn("1.0000%", met["est_str"])
+        self.assertIn("1.0000%", met["obs_str"])
+
 
 if __name__ == "__main__":
     unittest.main()
