@@ -1495,8 +1495,8 @@ def _resets_at_differs(r_a, r_b, thresh=120.0):
     return True
 
 
-def _find_pool_excursion_spans(rows, pool_key):
-    """Identify `(t_start, t_end)` time spans of sandwiched foreign-account excursions for one weekly pool."""
+def _find_pool_excursion_data(rows, pool_key):
+    """Return `(dropped_idxs, tight_spans, anchor_idxs)` for sandwiched excursions in one weekly pool."""
     chron = []
     for idx, r in enumerate(rows):
         pw = (r.get("pools") or {}).get(pool_key) or {}
@@ -1511,7 +1511,7 @@ def _find_pool_excursion_spans(rows, pool_key):
             continue
         chron.append((t_ep, idx, ep))
     if len(chron) < 3:
-        return []
+        return set(), [], set()
     chron.sort()
 
     runs = []  # [ep, t_start, t_end, [idxs]]
@@ -1523,9 +1523,10 @@ def _find_pool_excursion_spans(rows, pool_key):
             runs[-1][3].append(idx)
 
     if len(runs) < 3:
-        return []
+        return set(), [], {i for _, i, _ in chron}
 
-    exc_spans = []
+    dropped_idxs = set()
+    tight_spans = []
     dropped = [False] * len(runs)
     for k in range(2, len(runs)):
         ep_k, tk_start, _, idxs_k = runs[k]
@@ -1542,30 +1543,43 @@ def _find_pool_excursion_spans(rows, pool_key):
             if len(idxs_j) < 2:
                 continue
             if abs(ep_k - ep_j) <= 120.0:
+                any_new = False
                 for m in range(j + 1, k):
                     if not dropped[m]:
                         dropped[m] = True
-                        exc_spans.append((runs[m][1] - 5.0, runs[m][2] + 5.0))
+                        any_new = True
+                        dropped_idxs.update(runs[m][3])
+                if any_new:
+                    tight_spans.append((runs[j + 1][1], runs[k - 1][2]))
                 break
-    return exc_spans
+    anchor_idxs = set()
+    for r_i, run in enumerate(runs):
+        if not dropped[r_i]:
+            anchor_idxs.update(run[3])
+    return dropped_idxs, tight_spans, anchor_idxs
 
 
 def _find_ledger_excursion_indices(rows):
     """Identify row indices belonging to temporary foreign-account resetsAt excursions in `rows`."""
     if not rows:
         return set()
-    exc_spans = _find_pool_excursion_spans(rows, "gemini_weekly") + _find_pool_excursion_spans(
-        rows, "claude_gpt_weekly"
-    )
-    if not exc_spans:
+    gem_drop, gem_spans, gem_anc = _find_pool_excursion_data(rows, "gemini_weekly")
+    cg_drop, cg_spans, cg_anc = _find_pool_excursion_data(rows, "claude_gpt_weekly")
+    exact_dropped = gem_drop | cg_drop
+    tight_spans = gem_spans + cg_spans
+    if not exact_dropped and not tight_spans:
         return set()
-    exc_idxs = set()
-    for idx, r in enumerate(rows):
-        t_ep = _turn_epoch(r)
-        if t_ep is None:
-            continue
-        if any(a <= t_ep <= b for a, b in exc_spans):
-            exc_idxs.add(idx)
+    protected_anchors = (gem_anc | cg_anc) - exact_dropped
+    exc_idxs = set(exact_dropped)
+    if tight_spans:
+        for idx, r in enumerate(rows):
+            if idx in exc_idxs or idx in protected_anchors:
+                continue
+            t_ep = _turn_epoch(r)
+            if t_ep is None:
+                continue
+            if any(a <= t_ep <= b for a, b in tight_spans):
+                exc_idxs.add(idx)
     return exc_idxs
 
 
@@ -1756,7 +1770,7 @@ def estimate_five_h_ratio(rows, monitor_rows=None, pool="gemini", default_ratio=
     pkw = "claude_gpt_weekly" if is_3p else "gemini_weekly"
 
     for r in rows or []:
-        if r.get("status") != "ok" or r.get("_any_mid_reset") or r.get("_any_false_reset"):
+        if r.get("status") != "ok" or r.get("_is_excursion") or r.get("_any_mid_reset") or r.get("_any_false_reset"):
             continue
         m_name = str(r.get("model") or "")
         if is_third_party_model(m_name) != is_3p:
@@ -1784,6 +1798,8 @@ def estimate_five_h_ratio(rows, monitor_rows=None, pool="gemini", default_ratio=
         dk5, dkw = ("dc5", "dcw") if is_3p else ("dg5", "dgw")
         rk5, rkw = ("c5", "cw") if is_3p else ("g5", "gw")
         for c in clean_rows:
+            if c.get("excursion") or c.get("excursionRecovery"):
+                continue
             if c["window_resets"][rk5] or c["window_resets"][rkw]:
                 continue
             if c["reset_flags"][rk5] or c["reset_flags"][rkw]:
@@ -3350,6 +3366,7 @@ def apply_local_token_correction(
                         )
                         for r in (ledger_rows or [])
                         if r.get("status") != "long_gap"
+                        and not r.get("_is_excursion")
                         and not is_third_party_model(r.get("model"))
                         and float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0) > t_pre
                     )
@@ -3407,6 +3424,7 @@ def apply_local_token_correction(
                     )
                     for r in (ledger_rows or [])
                     if r.get("status") != "long_gap"
+                    and not r.get("_is_excursion")
                     and not is_third_party_model(r.get("model"))
                     and float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0) > t_pre
                 )
@@ -3454,7 +3472,7 @@ def apply_local_token_correction(
     s0 = 0
     for i in range(1, len(out)):
         wr = out[i]["window_resets"]
-        if wr.get("g5") or wr.get("gw"):
+        if wr.get("g5") or wr.get("gw") or out[i].get("excursionRecovery"):
             segs_bounds.append((s0, i))
             s0 = i
     segs_bounds.append((s0, len(out)))
@@ -3489,7 +3507,7 @@ def apply_local_token_correction(
 
     gem_turns = []
     for r in ledger_rows or []:
-        if r.get("status") == "long_gap" or is_third_party_model(r.get("model")):
+        if r.get("status") == "long_gap" or r.get("_is_excursion") or is_third_party_model(r.get("model")):
             continue
         s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0)
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)

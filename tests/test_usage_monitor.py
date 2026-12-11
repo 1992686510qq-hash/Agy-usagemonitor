@@ -2896,6 +2896,100 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertLess(rb_corr[-1]["dgw"], 0.5)
         self.assertAlmostEqual(rb_corr[-1]["gw"], 11.9167, places=3)
 
+    def test_excursion_cross_pool_sync_rule_a_isolation_and_tight_span_bounds(self):
+        am = self.agy_monitor
+        au = self.agy_usage
+        t0 = 1796700000.0
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        # 1. Cross-pool monitor alignment: gw detects excursion while main account cw has empty resetsAt;
+        #    foreign cw spend (+50%) and intra-excursion g5 glitch must NOT leak or set excursionRecovery=True inside excursion.
+        res_a = {"g5": "2026-12-10T18:00:00Z", "gw": "2026-12-13T00:04:00Z", "c5": "", "cw": ""}
+        res_b = {"g5": "", "gw": "2026-12-16T02:27:37Z", "c5": "", "cw": "2026-12-18T00:00:00Z"}
+        mon_rows = []
+        for i in range(5):
+            mon_rows.append({
+                "ts": t0 + i * 60.0, "iso": _iso(t0 + i * 60.0), "ok": True,
+                "idleSec": (500.0 if i == 4 else 5.0), "localActive": (0 if i == 4 else 1),
+                "g5": round(i * 0.4 + (2.0 if i == 4 else 0.0), 4),
+                "gw": round(10.0 + i * 0.1 + (0.5 if i == 4 else 0.0), 4),
+                "c5": 0.0, "cw": 0.0, "events": [], "resets": dict(res_a),
+            })
+        # Excursion: 10 ticks with foreign cw rising 10 -> 100% and a 1-tick gw stale glitch inside
+        t_exc = t0 + 360.0
+        for i in range(10):
+            r_cur = dict(res_a if i == 3 else res_b)
+            mon_rows.append({
+                "ts": t_exc + i * 60.0, "iso": _iso(t_exc + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": (9.0 if i == 3 else 0.0),
+                "gw": (10.9 if i == 3 else round(i * 6.0, 4)),
+                "c5": 0.0, "cw": round((i + 1) * 5.0, 4),
+                "events": [], "resets": r_cur,
+            })
+        # Sustained return to Account A
+        t_ret = t_exc + 900.0
+        for i in range(5):
+            mon_rows.append({
+                "ts": t_ret + i * 60.0, "iso": _iso(t_ret + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": round(3.6 + i * 0.4, 4), "gw": round(10.9 + i * 0.1, 4),
+                "c5": 0.0, "cw": 0.0, "events": [], "resets": dict(res_a),
+            })
+        clean = am.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        for idx in range(5, 15):
+            self.assertTrue(clean[idx]["excursion"])
+            self.assertFalse(clean[idx]["excursionRecovery"])
+            self.assertEqual(clean[idx]["dcw"], 0.0)
+            self.assertEqual(clean[idx]["dg5"], 0.0)
+        self.assertTrue(clean[15]["excursionRecovery"])
+        self.assertFalse(clean[15]["excursion"])
+        summ = am.summarize_clean_rows(mon_rows, clean)
+        self.assertAlmostEqual(summ["pool_up"]["cw"], 0.0, places=5)
+        self.assertEqual(summ["reset_counts"]["cw"], 0)
+
+        # 2. Rule A must NOT let an _is_excursion turn swallow legitimate pre-excursion idle external spend (+0.5% at tick 4)
+        exc_turn = {
+            "ts": t_exc + 90.0, "startTs": t_exc + 60.0,
+            "startIso": _iso(t_exc + 60.0), "endIso": _iso(t_exc + 90.0),
+            "model": "gemini-4-neon-xhigh", "status": "ok", "_is_excursion": True,
+            "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            "pools": {"gemini_weekly": {"start": 0.0, "end": 10.0, "delta": 10.0, "resetsAt": res_b["gw"]}},
+        }
+        corr, meta = au.apply_local_token_correction(
+            clean, [exc_turn], {"gemini-4-neon-xhigh": 0.5}, five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(meta["tokenCorrectedGw"], 0.0, places=5)
+        self.assertAlmostEqual(corr[4]["dgw_idle_on"], 0.6, places=4)
+
+        # 3. Tight excursion span: anchor 3s before excursion is NEVER swallowed, while mid-gap transcript_only IS captured
+        res_b2 = "2026-12-17T02:27:37Z"
+
+        def _lrow(dt_s, rw, status="ok"):
+            row = {
+                "ts": t0 + dt_s + 2.0, "startTs": t0 + dt_s,
+                "startIso": _iso(t0 + dt_s), "endIso": _iso(t0 + dt_s + 2.0),
+                "model": "gemini-4-hydrogen-xhigh", "status": status,
+                "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {},
+            }
+            if rw is not None:
+                row["pools"]["gemini_weekly"] = {"start": 10.0, "end": 10.1, "delta": 0.1, "reset": False, "resetsAt": rw}
+            return row
+
+        span_rows = [
+            _lrow(0, res_a["gw"]),
+            _lrow(97, res_a["gw"]),         # Anchor only 3s before excursion!
+            _lrow(100, res_b["gw"]),        # Excursion run 1
+            _lrow(150, None, status="transcript_only"),  # Gap between multi-segment excursion runs
+            _lrow(200, res_b2),             # Excursion run 2 (resetsAt drifted >120s)
+            _lrow(300, res_a["gw"]),        # Return anchor 1
+            _lrow(303, res_a["gw"]),        # Return anchor 2 (only 3s after)
+        ]
+        self.assertEqual(au._find_ledger_excursion_indices(span_rows), {2, 3, 4})
+
 
 if __name__ == "__main__":
     unittest.main()

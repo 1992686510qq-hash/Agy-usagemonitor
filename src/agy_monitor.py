@@ -800,9 +800,8 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     for pk in pool_keys:
         win_thresh = 120.0
         kept = kept_by_pool.get(pk) or []
-        exc_set = exc_by_pool.get(pk) or set()
-        if exc_set and kept:
-            kept = [item for item in kept if item[0] not in exc_set]
+        if exc_span_union and kept:
+            kept = [item for item in kept if item[0] not in exc_span_union]
 
         if not kept:
             win_data[pk] = []
@@ -921,7 +920,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     for pk in pool_keys:
         v1_windows = win_data.get(pk) or []
         switch_flags = win_is_switch.get(pk) or []
-        exc_span_pk = exc_span_by_pool.get(pk) or set()
+        exc_span_pk = exc_span_union
         if not v1_windows:
             continue
 
