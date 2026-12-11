@@ -2396,6 +2396,715 @@ class AgyUsageMonitorTests(unittest.TestCase):
         for cid in called_ids:
             self.assertIn(cid, html_ids)
 
+    def test_mixed_plan_execute_turn_splits_pools_and_3p_weights(self):
+        # Verify per-pool token weights: Gemini 1:0.05:5 vs 3P (Claude/GPT) 1:0.04:4
+        self.assertEqual(self.agy_usage.model_token_weights("gemini-4-neon-xhigh"), (1.0, 0.05, 5.0))
+        self.assertEqual(self.agy_usage.model_token_weights("claude-opus-5-5-high"), (1.0, 0.04, 4.0))
+        self.assertAlmostEqual(
+            self.agy_usage.eq_input_1m({"input": 100_000, "cacheRead": 100_000, "output": 1_000}, "claude-opus-5-5-high"),
+            0.108,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            self.agy_usage.eq_input_1m({"input": 200_000, "cacheRead": 100_000, "output": 2_000}, "gemini-4-neon-xhigh"),
+            0.215,
+            places=6,
+        )
+
+        # Mixed turn: Claude planning step + Gemini execution step + uncalibrated Gemini sibling
+        now_dt = datetime.now().replace(microsecond=0)
+        t0 = now_dt - timedelta(minutes=2)
+        t1 = now_dt - timedelta(minutes=1)
+        mixed_row = {
+            "ts": t1.timestamp(),
+            "startTs": t0.timestamp(),
+            "startIso": t0.astimezone().isoformat(timespec="seconds"),
+            "endIso": t1.astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "workspace": "alpha-proj",
+            "model": "claude-opus-5-5-high",
+            "invocations": 2,
+            "tokens": {
+                "input": 300_000,
+                "cacheRead": 200_000,
+                "output": 3_000,
+                "total": 503_000,
+                "billedSteps": 2,
+                "models": ["claude-opus-5-5-high", "gemini-4-neon-xhigh"],
+            },
+            "tokenSteps": [
+                {
+                    "step": 1,
+                    "at": t0.astimezone().isoformat(timespec="seconds"),
+                    "type": "PLANNER_RESPONSE",
+                    "in": 100_000,
+                    "cache": 100_000,
+                    "out": 1_000,
+                    "model": "claude-opus-5-5-high",
+                },
+                {
+                    "step": 2,
+                    "at": t1.astimezone().isoformat(timespec="seconds"),
+                    "type": "PLANNER_RESPONSE",
+                    "in": 200_000,
+                    "cache": 100_000,
+                    "out": 2_000,
+                    "model": "gemini-4-neon-xhigh",
+                },
+            ],
+            "pools": {
+                "gemini_5h": {"start": 1.0, "end": 1.086, "delta": 0.086, "reset": False, "resetsAt": "2026-12-20T00:00:00Z"},
+                "gemini_weekly": {"start": 5.0, "end": 5.0215, "delta": 0.0215, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+                "claude_gpt_weekly": {"start": 10.0, "end": 11.08, "delta": 1.08, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+            },
+        }
+        rates = {"claude-opus-5-5-high": 10.0, "gemini-4-neon-xhigh": 0.10}
+        self.assertTrue(self.agy_usage.row_touches_pool(mixed_row, "gemini"))
+        self.assertTrue(self.agy_usage.row_touches_pool(mixed_row, "claude_gpt"))
+        self.assertAlmostEqual(
+            self.agy_usage.row_pool_theoretical_weekly(mixed_row, rates, "claude_gpt"),
+            1.08,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            self.agy_usage.row_pool_theoretical_weekly(mixed_row, rates, "gemini"),
+            0.0215,
+            places=6,
+        )
+
+        # Partial calibration in same pool keeps calibrated portion instead of returning None
+        partial_row = dict(mixed_row)
+        partial_row["tokenSteps"] = list(mixed_row["tokenSteps"]) + [
+            {
+                "step": 3,
+                "at": t1.astimezone().isoformat(timespec="seconds"),
+                "type": "PLANNER_RESPONSE",
+                "in": 50_000,
+                "cache": 0,
+                "out": 0,
+                "model": "gemini-unknown-experimental",
+            }
+        ]
+        self.assertAlmostEqual(
+            self.agy_usage.row_pool_theoretical_weekly(partial_row, rates, "gemini"),
+            0.0215,
+            places=6,
+        )
+
+        self.agy_usage.annotate_pool_anomalies([mixed_row])
+        s = self.agy_usage.summarize_period([mixed_row], now_dt - timedelta(hours=1), rates)
+        self.assertAlmostEqual(s["local_est_cw"], 1.08, places=6)
+        self.assertAlmostEqual(s["local_est_gw"], 0.0215, places=6)
+        self.assertEqual(s["cg_steps"], 1)
+        self.assertEqual(s["gem_steps"], 1)
+        self.assertEqual(s["cg_in_tok"], 100_000)
+        self.assertEqual(s["gem_in_tok"], 200_000)
+        self.assertAlmostEqual(s["active_cw"], 1.08, places=6)
+        self.assertAlmostEqual(s["active_gw"], 0.0215, places=6)
+
+        # Dashboard attribution buckets split mixed turn cleanly across both pools
+        buckets = self.dashboard_data._build_attribution_buckets(
+            "24h", now_dt, now_dt - timedelta(hours=2), [mixed_row], [], rates
+        )
+        self.assertAlmostEqual(sum(b["cwLocal"] for b in buckets), 1.08, places=4)
+        self.assertAlmostEqual(sum(b["gwLocal"] for b in buckets), 0.0215, places=4)
+
+        # Dashboard model rows use 3P weights for Claude (1.08%) and Gemini weights for Gemini (0.0215%)
+        m_rows = {r["model"]: r for r in self.dashboard_data._build_model_rows([mixed_row], rates, {})}
+        self.assertAlmostEqual(m_rows["claude-opus-5-5-high"]["estGw"], 1.08, places=4)
+        self.assertAlmostEqual(m_rows["gemini-4-neon-xhigh"]["estGw"], 0.0215, places=4)
+
+        # Rule A uses ONLY Gemini portion (0.0215%), NOT Claude's 1.08%
+        clean_rows = [
+            {
+                "ts": t0.timestamp() - 60.0,
+                "iso": (t0 - timedelta(seconds=60)).astimezone().isoformat(timespec="seconds"),
+                "gw": 5.0, "raw_gw": 5.0, "g5": 1.0, "raw_g5": 1.0, "dgw": 0.0, "dg5": 0.0,
+                "cw": 10.0, "raw_cw": 10.0, "c5": 0.0, "raw_c5": 0.0, "dcw": 0.0, "dc5": 0.0,
+                "idle": True, "pool_gaps": {"gw": 60.0, "cw": 60.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+            {
+                "ts": t0.timestamp() - 10.0,
+                "iso": (t0 - timedelta(seconds=10)).astimezone().isoformat(timespec="seconds"),
+                "gw": 5.5, "raw_gw": 5.5, "g5": 3.0, "raw_g5": 3.0, "dgw": 0.5, "dg5": 2.0,
+                "cw": 10.0, "raw_cw": 10.0, "c5": 0.0, "raw_c5": 0.0, "dcw": 0.0, "dc5": 0.0,
+                "idle": True, "pool_gaps": {"gw": 50.0, "cw": 50.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+        ]
+        corrected, meta = self.agy_usage.apply_local_token_correction(clean_rows, [mixed_row], rates)
+        self.assertAlmostEqual(meta["tokenCorrectedGw"], 0.0215, places=4)
+        self.assertAlmostEqual(corrected[1]["dgw_active"], 0.0215, places=4)
+
+    def test_same_pool_overlap_calibration_and_in_flight_swarm_isolation(self):
+        base_ts = 1796000000.0
+
+        def _row(s_off, e_off, model, in_tok, gw_s, gw_e, cw_s=0.0, cw_e=0.0, steps=None):
+            s_ep, e_ep = base_ts + s_off, base_ts + e_off
+            r = {
+                "ts": e_ep,
+                "startTs": s_ep,
+                "startIso": datetime.fromtimestamp(s_ep).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(e_ep).astimezone().isoformat(timespec="seconds"),
+                "status": "ok",
+                "model": model,
+                "tokens": {"input": in_tok, "cacheRead": 0, "output": 0, "total": in_tok, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": gw_s * 4.0, "end": gw_e * 4.0, "delta": (gw_e - gw_s) * 4.0, "reset": False, "resetsAt": "2026-12-20T00:00:00Z"},
+                    "gemini_weekly": {"start": gw_s, "end": gw_e, "delta": gw_e - gw_s, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+                    "claude_gpt_weekly": {"start": cw_s, "end": cw_e, "delta": cw_e - cw_s, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+                },
+            }
+            if steps is not None:
+                r["tokenSteps"] = steps
+                r["tokens"]["billedSteps"] = len(steps)
+            return r
+
+        # Cross-pool concurrent overlap: Claude and Gemini run simultaneously [0..60] & [10..50]
+        r_cg = _row(0, 60, "claude-opus-5-5-high", 100_000, 1.0, 1.0, cw_s=0.0, cw_e=1.0)  # true 10.0%/1M
+        r_gem = _row(10, 50, "gemini-4-neon-xhigh", 1_000_000, 1.0, 1.125, cw_s=0.0, cw_e=1.0)  # true 0.125%/1M
+
+        # Poisoned Gemini turn overlapped by an in-flight swarm row (`extra_overlap_rows`) at [200..260]
+        r_gem_poison = _row(200, 260, "gemini-4-carbon-high", 100_000, 2.0, 5.0)  # bogus 30%/1M due to swarm!
+        r_gem_clean = _row(400, 440, "gemini-4-carbon-high", 200_000, 5.0, 5.10)  # true 0.50%/1M
+        in_flight_swarm = {
+            "ts": base_ts + 250,
+            "startTs": base_ts + 210,
+            "status": "transcript_only",
+            "model": "gemini-4-carbon-high",
+            "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+        }
+
+        # Pass-2 mixed cross-pool turn: known Claude (10%/1M) + unknown Gemini (`gemini-4-hydrogen-xhigh`, true 0.0625%/1M)
+        r_mix_cross = _row(
+            600,
+            660,
+            "claude-opus-5-5-high",
+            1_100_000,
+            6.0,
+            6.0625,
+            cw_s=2.0,
+            cw_e=3.0,
+            steps=[
+                {"step": 1, "at": "", "type": "PLANNER_RESPONSE", "in": 100_000, "cache": 0, "out": 0, "model": "claude-opus-5-5-high"},
+                {"step": 2, "at": "", "type": "PLANNER_RESPONSE", "in": 1_000_000, "cache": 0, "out": 0, "model": "gemini-4-hydrogen-xhigh"},
+            ],
+        )
+
+        rows = [r_cg, r_gem, r_gem_poison, r_gem_clean, r_mix_cross]
+        self.agy_usage.annotate_pool_anomalies(rows)
+        ov, cl = self.agy_usage.build_overlap_clusters(rows)
+        # Global overlap includes both cross-pool turns
+        self.assertIn(0, ov)
+        self.assertIn(1, ov)
+
+        rates, _ = self.agy_usage.calibrate_weekly_model_rates(
+            rows, ov, cl, gem_ratio=4.0, extra_overlap_rows=[in_flight_swarm]
+        )
+        self.assertAlmostEqual(rates["claude-opus-5-5-high"], 10.0, places=4)
+        self.assertAlmostEqual(rates["gemini-4-neon-xhigh"], 0.125, places=4)
+        # In-flight swarm excluded r_gem_poison so carbon calibrated strictly from r_gem_clean
+        self.assertAlmostEqual(rates["gemini-4-carbon-high"], 0.50, places=4)
+        # Pass-2 solved unknown Gemini model without subtracting Claude's known_est
+        self.assertAlmostEqual(rates["gemini-4-hydrogen-xhigh"], 0.0625, places=4)
+
+    def test_detect_quota_week_start_preserves_first_spend_with_server_clock_lead(self):
+        # Reset at 19:06:42 -> first turn runs 20:08:56..20:10:07 -> monitor tick 20:10:11 reports cw=2.7026%
+        # with resetsAt quantized +14s ahead (20:10:25 + 7d). Week start must pull back so 2.7026% is NOT dropped.
+        reset_dt = datetime(2026, 12, 8, 19, 6, 42)
+        t_pre0 = datetime(2026, 12, 8, 20, 9, 10)
+        t_turn_s = datetime(2026, 12, 8, 20, 8, 56)
+        t_turn_e = datetime(2026, 12, 8, 20, 10, 7)
+        t_first_mon = datetime(2026, 12, 8, 20, 10, 11)
+        t_last_mon = datetime(2026, 12, 10, 21, 0, 0)
+        resets_at_dt = datetime(2026, 12, 15, 20, 10, 25)
+        resets_at_iso = resets_at_dt.astimezone().isoformat(timespec="seconds")
+
+        gem_res_iso = (datetime(2026, 12, 13, 8, 0, 0)).astimezone().isoformat(timespec="seconds")
+
+        def _mon(dt, cw, res_cw="", idle_s=10):
+            return {
+                "ts": dt.timestamp(),
+                "iso": dt.astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": cw,
+                "dg5": 0.0, "dgw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                "idleSec": idle_s, "localActive": 1, "events": [],
+                "resets": {"g5": "", "gw": gem_res_iso, "c5": "", "cw": res_cw},
+            }
+
+        mon_rows = [
+            _mon(reset_dt - timedelta(minutes=1), 90.0, reset_dt.astimezone().isoformat(timespec="seconds")),
+            _mon(reset_dt, 0.0, ""),
+            _mon(t_pre0, 0.0, ""),
+            _mon(t_first_mon, 2.7026, resets_at_iso),
+            _mon(t_last_mon, 99.8234, resets_at_iso),
+        ]
+        led_rows = [
+            {
+                "ts": t_turn_e.timestamp(),
+                "startTs": t_turn_s.timestamp(),
+                "startIso": t_turn_s.astimezone().isoformat(timespec="seconds"),
+                "endIso": t_turn_e.astimezone().isoformat(timespec="seconds"),
+                "status": "ok",
+                "model": "claude-opus-5-5-high",
+                "tokens": {"input": 270_260, "cacheRead": 0, "output": 0, "total": 270_260, "billedSteps": 1},
+                "pools": {
+                    "claude_gpt_weekly": {"start": 0.0, "end": 2.7026, "delta": 2.7026, "reset": False, "resetsAt": resets_at_iso},
+                },
+            }
+        ]
+        clean = self.agy_monitor.clean_monitor_timeline(mon_rows)
+        cg_wk = self.agy_usage.detect_quota_week_start(
+            led_rows, datetime(2026, 12, 1), monitor_rows=mon_rows, pool_key="claude_gpt_weekly", clean_rows=clean
+        )
+        self.assertGreaterEqual(cg_wk, reset_dt)
+        self.assertLessEqual(cg_wk, t_turn_s)
+
+        rec = self.agy_usage.reconcile_shared_pools(
+            led_rows, mon_rows, {"claude-opus-5-5-high": 10.0}, cg_wk
+        )
+        self.assertAlmostEqual(rec["claude_gpt"]["poolTotal"], 99.8234, places=4)
+        self.assertAlmostEqual(rec["claude_gpt"]["startClean"], 0.0, places=4)
+
+        # Also verify offline/between-ticks reset where first tick of new week already has cw=2.7026
+        mon_gap_reset = [
+            _mon(reset_dt - timedelta(minutes=1), 90.0, reset_dt.astimezone().isoformat(timespec="seconds")),
+            _mon(t_first_mon, 2.7026, resets_at_iso),
+            _mon(t_last_mon, 99.8234, resets_at_iso),
+        ]
+        cg_wk_gap = self.agy_usage.detect_quota_week_start(
+            led_rows, datetime(2026, 12, 1), monitor_rows=mon_gap_reset, pool_key="claude_gpt_weekly"
+        )
+        self.assertLessEqual(cg_wk_gap, t_turn_s)
+        self.assertGreater(cg_wk_gap, reset_dt - timedelta(minutes=1))
+        rec_gap = self.agy_usage.reconcile_shared_pools(
+            led_rows, mon_gap_reset, {"claude-opus-5-5-high": 10.0}, cg_wk_gap
+        )
+        self.assertAlmostEqual(rec_gap["claude_gpt"]["poolTotal"], 99.8234, places=4)
+
+        # Lead > 300s (e.g. 2 hours) must NOT pull back
+        far_resets_iso = (datetime(2026, 12, 15, 22, 30, 0)).astimezone().isoformat(timespec="seconds")
+        mon_far = [
+            _mon(reset_dt, 0.0, ""),
+            _mon(t_first_mon, 1.0, far_resets_iso),
+        ]
+        wk_far = self.agy_usage.detect_quota_week_start([], datetime(2026, 12, 1), monitor_rows=mon_far, pool_key="claude_gpt_weekly")
+        self.assertEqual(wk_far, datetime(2026, 12, 8, 22, 30, 0))
+
+    def test_unlabeled_checkpoint_never_billed_to_third_party_pool(self):
+        self.assertGreaterEqual(self.session_telemetry.CACHE_VERSION, 3)
+
+        # (a) Pure Claude turn with unlabeled CHECKPOINT -> CHECKPOINT must go to "auto", NOT Claude
+        pure_cg_row = {
+            "model": "claude-opus-5-5-high",
+            "tokenSteps": [
+                {"step": 1, "type": "PLANNER_RESPONSE", "in": 100_000, "cache": 0, "out": 1_000, "model": "claude-opus-5-5-high"},
+                {"step": 2, "type": "CHECKPOINT", "in": 500_000, "cache": 0, "out": 5_000},
+                {"step": 3, "type": "PLANNER_RESPONSE", "in": 50_000, "cache": 0, "out": 500, "model": "claude-opus-5-5-high"},
+            ],
+        }
+        by_m_cg = self.agy_usage.split_turn_steps_by_model(pure_cg_row)
+        self.assertEqual(by_m_cg["claude-opus-5-5-high"]["input"], 150_000)
+        self.assertEqual(by_m_cg["auto"]["input"], 500_000)
+
+        # (b) Mixed Claude -> unlabeled CHECKPOINT -> Gemini turn -> CHECKPOINT attaches to Gemini, NOT Claude
+        mixed_row = {
+            "model": "claude-opus-5-5-high",
+            "tokenSteps": [
+                {"step": 1, "type": "PLANNER_RESPONSE", "in": 100_000, "cache": 0, "out": 0, "model": "claude-opus-5-5-high"},
+                {"step": 2, "type": "CHECKPOINT", "in": 400_000, "cache": 0, "out": 0},
+                {"step": 3, "type": "PLANNER_RESPONSE", "in": 80_000, "cache": 0, "out": 0, "model": "gemini-4-neon-xhigh"},
+            ],
+        }
+        by_m_mix = self.agy_usage.split_turn_steps_by_model(mixed_row)
+        self.assertEqual(by_m_mix["claude-opus-5-5-high"]["input"], 100_000)
+        self.assertEqual(by_m_mix["gemini-4-neon-xhigh"]["input"], 480_000)
+        self.assertNotIn("auto", by_m_mix)
+
+        # (c) Live transcript parser & session_telemetry parser both keep unlabeled CHECKPOINT out of Claude
+        cid = "aaaaaaaa-1111-2222-3333-444444444444"
+        tdir = os.path.join(self.brain_dir, cid, ".system_generated", "logs")
+        os.makedirs(tdir, exist_ok=True)
+        now_dt = datetime.now().replace(microsecond=0)
+        t_iso = (now_dt - timedelta(minutes=2)).astimezone().isoformat(timespec="seconds")
+        tp = os.path.join(tdir, "transcript.jsonl")
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": t_iso,
+                "model": "claude-opus-5-5-high", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0,
+            }) + "\n")
+            f.write(json.dumps({
+                "step_index": 2, "type": "CHECKPOINT", "created_at": t_iso,
+                "input_tokens": 900_000, "cache_read_tokens": 0, "output_tokens": 0,
+            }) + "\n")
+
+        self.agy_usage.clear_live_transcript_cache()
+        tp_st = os.stat(tp)
+        live_steps = self.agy_usage._read_transcript_billed_steps_cached(tp, tp_st.st_mtime_ns, tp_st.st_size)
+        self.assertEqual(live_steps[0][3], "claude-opus-5-5-high")
+        self.assertEqual(live_steps[1][3], "auto")
+
+        # Seed a single calibrated Claude ledger turn so session_telemetry has exact 10%/1M rate
+        led_t0 = (now_dt - timedelta(minutes=10)).timestamp()
+        led_t1 = (now_dt - timedelta(minutes=9)).timestamp()
+        cal_row = {
+            "ts": led_t1,
+            "startTs": led_t0,
+            "startIso": datetime.fromtimestamp(led_t0).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(led_t1).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "claude-opus-5-5-high",
+            "conversationId": "other001",
+            "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+            "pools": {
+                "claude_gpt_weekly": {"start": 0.0, "end": 1.0, "delta": 1.0, "reset": False, "resetsAt": (now_dt + timedelta(days=5)).astimezone().isoformat(timespec="seconds")},
+            },
+        }
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cal_row) + "\n")
+
+        self.dashboard_data._clear_caches()
+        ov = self.session_telemetry.build_sessions_overview(window="7d")
+        # Only 100k Claude tokens billed (1.0%), NOT 1.0M (10.0%)!
+        self.assertAlmostEqual(ov["summary"]["cgWeeklyPct"], 1.0, places=4)
+        self.assertEqual(ov["summary"]["uncalibratedTok"], 900_000)
+
+    def test_step_model_mismatch_turn_measured_delta_and_cli_split_tables(self):
+        # Reproduce hook_m=claude with actual Gemini steps (e.g. mid-session model switch)
+        base_ts = 1796100000.0
+        mismatch_row = {
+            "ts": base_ts + 20,
+            "startTs": base_ts,
+            "startIso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 20).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "workspace": "beta-proj",
+            "model": "claude-opus-5-5-high",
+            "invocations": 1,
+            "tokens": {"input": 150_000, "cacheRead": 0, "output": 800, "total": 150_800, "billedSteps": 1},
+            "tokenSteps": [
+                {"step": 1, "at": "", "type": "PLANNER_RESPONSE", "in": 150_000, "cache": 0, "out": 800, "model": "gemini-4-hydrogen-xhigh"}
+            ],
+            "pools": {
+                "gemini_5h": {"start": 10.0, "end": 10.03854, "delta": 0.03854, "reset": False, "resetsAt": "2026-12-20T00:00:00Z"},
+                "gemini_weekly": {"start": 20.0, "end": 20.009635, "delta": 0.009635, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+                "claude_gpt_weekly": {"start": 50.0, "end": 50.0, "delta": 0.0, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+            },
+        }
+        self.agy_usage.annotate_pool_anomalies([mismatch_row])
+        obs_v, obs_kind = self.agy_usage.turn_measured_weekly_delta(mismatch_row, five_h_to_weekly=0.25)
+        self.assertEqual(obs_kind, "ok")
+        self.assertAlmostEqual(obs_v, 0.009635, places=6)
+
+        items = self.agy_usage.build_recent_display_items([mismatch_row], expand_subagents=False)
+        met = self.agy_usage.compute_display_item_metrics(
+            items[0], set(), {"gemini-4-hydrogen-xhigh": 0.0625, "claude-opus-5-5-high": 10.0}
+        )
+        self.assertIn("hydrogen-xhigh", met["m_disp"])
+        self.assertIn("0.0096%", met["obs_str"])
+
+        # print_model_table must display both Gemini and Claude/GPT pool totals when Claude/GPT is present
+        cg_row = {
+            "ts": base_ts + 100,
+            "startTs": base_ts + 80,
+            "startIso": datetime.fromtimestamp(base_ts + 80).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 100).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "claude-opus-5-5-high",
+            "invocations": 1,
+            "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+            "pools": {},
+        }
+        import contextlib
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.agy_usage.print_model_table(
+                [mismatch_row, cg_row],
+                {"gemini-4-hydrogen-xhigh": 0.0625, "claude-opus-5-5-high": 10.0},
+                {"gemini-4-hydrogen-xhigh": [0.0625], "claude-opus-5-5-high": [10.0]},
+            )
+        out = buf.getvalue()
+        self.assertIn("3P 1:0.04:4", out)
+        self.assertIn("Claude/GPT 池理论合计", out)
+        self.assertIn("1.0000%", out)
+
+    def test_exhausted_ceiling_clamp_and_cluster_between_reset_excluded_from_calibration(self):
+        base_ts = 1796200000.0
+        r1 = "2026-12-15T12:00:00Z"
+        r2 = "2026-12-22T12:00:00Z"
+
+        # Clean Claude sample: 10.0%/1M
+        clean_cg = {
+            "ts": base_ts + 20, "startTs": base_ts,
+            "startIso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 20).astimezone().isoformat(timespec="seconds"),
+            "status": "ok", "model": "claude-opus-5-5-high",
+            "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+            "pools": {"claude_gpt_weekly": {"start": 80.0, "end": 82.0, "delta": 2.0, "reset": False, "resetsAt": r1}},
+        }
+        # Ceiling-clamped exhaustion turn: 99.823 -> 100.0 (clipped delta 0.177% on 0.2M = 0.885%/1M!)
+        clamped_cg = {
+            "ts": base_ts + 120, "startTs": base_ts + 100,
+            "startIso": datetime.fromtimestamp(base_ts + 100).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 120).astimezone().isoformat(timespec="seconds"),
+            "status": "ok", "model": "claude-opus-5-5-high",
+            "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+            "pools": {"claude_gpt_weekly": {"start": 99.823, "end": 100.0, "delta": 0.177, "reset": False, "resetsAt": r1}},
+        }
+        # Already exhausted 100 -> 100 turn (delta 0.0)
+        exhausted_cg = {
+            "ts": base_ts + 220, "startTs": base_ts + 200,
+            "startIso": datetime.fromtimestamp(base_ts + 200).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 220).astimezone().isoformat(timespec="seconds"),
+            "status": "ok", "model": "claude-opus-5-5-high",
+            "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+            "pools": {"claude_gpt_weekly": {"start": 100.0, "end": 100.0, "delta": 0.0, "reset": False, "resetsAt": r1}},
+        }
+
+        # Overlapping 2-turn Gemini cluster crossing weekly reset boundary (r1 -> r2):
+        # min(80, 0)=0, max(85, 2)=85 would produce bogus 85%/0.2M = 425%/1M if not excluded!
+        c_before = {
+            "ts": base_ts + 420, "startTs": base_ts + 400,
+            "startIso": datetime.fromtimestamp(base_ts + 400).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 420).astimezone().isoformat(timespec="seconds"),
+            "status": "ok", "model": "gemini-4-neon-xhigh",
+            "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+            "pools": {
+                "gemini_5h": {"start": 20.0, "end": 20.05, "delta": 0.05, "reset": False, "resetsAt": r1},
+                "gemini_weekly": {"start": 80.0, "end": 80.0125, "delta": 0.0125, "reset": False, "resetsAt": r1},
+            },
+        }
+        c_after = {
+            "ts": base_ts + 435, "startTs": base_ts + 410,
+            "startIso": datetime.fromtimestamp(base_ts + 410).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 435).astimezone().isoformat(timespec="seconds"),
+            "status": "ok", "model": "gemini-4-neon-xhigh",
+            "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+            "pools": {
+                "gemini_5h": {"start": 0.0, "end": 0.05, "delta": 0.05, "reset": False, "resetsAt": r2},
+                "gemini_weekly": {"start": 0.0, "end": 0.0125, "delta": 0.0125, "reset": False, "resetsAt": r2},
+            },
+        }
+
+        rows = [clean_cg, clamped_cg, exhausted_cg, c_before, c_after]
+        self.agy_usage.annotate_pool_anomalies(rows)
+        ov, cl = self.agy_usage.build_overlap_clusters(rows)
+        rates, samples = self.agy_usage.calibrate_weekly_model_rates(rows, ov, cl, gem_ratio=4.0)
+
+        self.assertAlmostEqual(rates["claude-opus-5-5-high"], 10.0, places=4)
+        self.assertEqual(len(samples["claude-opus-5-5-high"]), 1)
+        self.assertNotIn("gemini-4-neon-xhigh", rates)
+
+    def test_external_bursts_mixed_turn_uncalibrated_gemini_no_claude_leakage(self):
+        base_ts = 1796300000.0
+        # Mixed turn: Claude (calibrated, delta cw = 8.0%) + Gemini (UNCALIBRATED, delta gw = 0.05%)
+        mixed_uncal_gem = {
+            "ts": base_ts + 120,
+            "startTs": base_ts + 60,
+            "startIso": datetime.fromtimestamp(base_ts + 60).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 120).astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "claude-opus-5-5-high",
+            "tokens": {"input": 800_000, "cacheRead": 0, "output": 0, "total": 800_000, "billedSteps": 2},
+            "tokenSteps": [
+                {"step": 1, "at": "", "type": "PLANNER_RESPONSE", "in": 700_000, "cache": 0, "out": 0, "model": "claude-opus-5-5-high"},
+                {"step": 2, "at": "", "type": "PLANNER_RESPONSE", "in": 100_000, "cache": 0, "out": 0, "model": "gemini-uncalibrated-preview"},
+            ],
+            "pools": {
+                "gemini_5h": {"start": 10.0, "end": 10.20, "delta": 0.20, "reset": False, "resetsAt": "2026-12-20T00:00:00Z"},
+                "gemini_weekly": {"start": 20.0, "end": 20.05, "delta": 0.05, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+                "claude_gpt_weekly": {"start": 10.0, "end": 18.0, "delta": 8.0, "reset": False, "resetsAt": "2026-12-25T00:00:00Z"},
+            },
+        }
+        self.agy_usage.annotate_pool_anomalies([mixed_uncal_gem])
+
+        # Active Gemini monitor burst of +1.50% during the turn -> ~1.45% is external concurrent!
+        clean_rows = [
+            {
+                "ts": base_ts + 60,
+                "iso": datetime.fromtimestamp(base_ts + 60).astimezone().isoformat(timespec="seconds"),
+                "gw": 20.0, "raw_gw": 20.0, "g5": 10.0, "raw_g5": 10.0, "dgw": 0.0, "dg5": 0.0,
+                "cw": 10.0, "raw_cw": 10.0, "c5": 0.0, "raw_c5": 0.0, "dcw": 0.0, "dc5": 0.0,
+                "idle": False, "pool_gaps": {"gw": 60.0, "cw": 60.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+            {
+                "ts": base_ts + 120,
+                "iso": datetime.fromtimestamp(base_ts + 120).astimezone().isoformat(timespec="seconds"),
+                "gw": 21.50, "raw_gw": 21.50, "g5": 16.0, "raw_g5": 16.0, "dgw": 1.50, "dg5": 6.0,
+                "cw": 18.0, "raw_cw": 18.0, "c5": 0.0, "raw_c5": 0.0, "dcw": 8.0, "dc5": 0.0,
+                "idle": False, "pool_gaps": {"gw": 60.0, "cw": 60.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+        ]
+        bursts = self.dashboard_data._build_external_bursts(
+            clean_rows,
+            [mixed_uncal_gem],
+            weekly_rates={"claude-opus-5-5-high": 10.0},
+            five_h_ratio=4.0,
+        )
+        self.assertEqual(len(bursts), 1)
+        self.assertTrue(bursts[0]["hasConcurrent"])
+        # External concurrent Gemini must be ~1.45%, NOT masked to 0 by Claude's 8.0%!
+        self.assertAlmostEqual(bursts[0]["concurrentGwDelta"], 1.45, places=2)
+
+    def test_backfill_error_zero_step_lock_safe_merge_malformed_ledger_and_atomic_hook(self):
+        # 1. is_missing_tokens_row skips 0-step ERROR rows with bound empty tokens dict
+        err_row = {
+            "status": "ok",
+            "terminationReason": "ERROR",
+            "tokens": {"input": 0, "cacheRead": 0, "output": 0, "total": 0, "billedSteps": 0},
+        }
+        legacy_missing = {"status": "ok", "terminationReason": "END_TURN"}
+        ok_row = {"status": "ok", "tokens": {"billedSteps": 1}}
+        self.assertFalse(self.agy_usage.is_missing_tokens_row(err_row))
+        self.assertTrue(self.agy_usage.is_missing_tokens_row(legacy_missing))
+        self.assertFalse(self.agy_usage.is_missing_tokens_row(ok_row))
+
+        # 2. load_entries handles malformed UTF-8 bytes and non-dict JSON lines safely
+        mal_path = os.path.join(self.tmp.name, "malformed_ledger.jsonl")
+        with open(mal_path, "wb") as bf:
+            bf.write(b"\xff\xfe bad utf8\n")
+            bf.write(b"[1, 2, 3]\n")
+            bf.write(b'"just a string"\n')
+            bf.write((json.dumps({"ts": 1.0, "model": "gemini-4-neon-xhigh"}) + "\n").encode("utf-8"))
+        loaded = self.agy_usage.load_entries(mal_path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["model"], "gemini-4-neon-xhigh")
+
+        # 3. run_backfill preserves a concurrent hook append that arrives during transcript scanning
+        conv_uuid = "bbbbbbbb-2222-3333-4444-555555555555"
+        tdir = os.path.join(self.brain_dir, conv_uuid, ".system_generated", "logs")
+        os.makedirs(tdir, exist_ok=True)
+        base_ts = 1796400000.0
+        t_iso = datetime.fromtimestamp(base_ts + 5).astimezone().isoformat(timespec="seconds")
+        with open(os.path.join(tdir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": t_iso,
+                "model": "gemini-4-neon-xhigh", "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 500,
+            }) + "\n")
+
+        old_row = {
+            "ts": base_ts + 10,
+            "startTs": base_ts,
+            "startIso": datetime.fromtimestamp(base_ts).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 10).astimezone().isoformat(timespec="seconds"),
+            "conversationId": conv_uuid[:8],
+            "model": "gemini-4-neon-xhigh",
+            "status": "ok",
+        }
+        err_ledger_row = dict(err_row)
+        err_ledger_row.update({
+            "ts": base_ts + 20, "startTs": base_ts + 15,
+            "startIso": datetime.fromtimestamp(base_ts + 15).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 20).astimezone().isoformat(timespec="seconds"),
+            "conversationId": "cccccccc", "model": "gemini-4-neon-xhigh",
+        })
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            f.write(json.dumps(old_row) + "\n")
+            f.write(json.dumps(err_ledger_row) + "\n")
+
+        concurrent_row = {
+            "ts": base_ts + 50,
+            "startTs": base_ts + 40,
+            "startIso": datetime.fromtimestamp(base_ts + 40).astimezone().isoformat(timespec="seconds"),
+            "endIso": datetime.fromtimestamp(base_ts + 50).astimezone().isoformat(timespec="seconds"),
+            "conversationId": "dddddddd",
+            "model": "gemini-4-neon-xhigh",
+            "status": "ok",
+            "tokens": {"input": 10_000, "cacheRead": 0, "output": 100, "total": 10_100, "billedSteps": 1},
+        }
+        orig_extract = self.agy_usage.extract_tokens_by_window
+
+        def _extract_with_concurrent_append(*args, **kwargs):
+            res = orig_extract(*args, **kwargs)
+            with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as af:
+                af.write(json.dumps(concurrent_row) + "\n")
+            return res
+
+        import contextlib
+
+        buf = io.StringIO()
+        with mock.patch.object(self.agy_usage, "extract_tokens_by_window", side_effect=_extract_with_concurrent_append):
+            with contextlib.redirect_stdout(buf):
+                self.agy_usage.run_backfill()
+
+        final_rows = self.agy_usage.load_entries(self.paths.LEDGER_PATH)
+        self.assertEqual(len(final_rows), 3)
+        by_cid = {r["conversationId"]: r for r in final_rows}
+        self.assertEqual(by_cid[conv_uuid[:8]]["tokens"]["billedSteps"], 1)
+        self.assertIn("dddddddd", by_cid)
+        self.assertIn("未匹配 0 条", buf.getvalue())
+
+        # 4. hook.handle_pre_invocation writes active_file atomically on create and increment
+        hook_mod = sys.modules["hook"]
+        with mock.patch.object(hook_mod, "fetch_antigravity_quota", return_value={"source": "ls", "pools": {}}), \
+             mock.patch.object(hook_mod, "atomic_write_text", wraps=hook_mod.atomic_write_text) as spy_aw:
+            payload = {"conversationId": "hook-atomic-1", "modelName": "gemini-4-neon-xhigh", "cwd": self.tmp.name}
+            hook_mod.handle_pre_invocation(payload)
+            hook_mod.handle_pre_invocation(payload)
+            self.assertEqual(spy_aw.call_count, 2)
+        active_fp = os.path.join(self.paths.ACTIVE_DIR, "hook-atomic-1.json")
+        with open(active_fp, "r", encoding="utf-8") as f:
+            st_obj = json.load(f)
+        self.assertEqual(st_obj["invocations"], 2)
+
+    def test_build_overlap_clusters_sort_sweep_equivalence_and_speed(self):
+        import random
+
+        rng = random.Random(42)
+        # Edge-case intervals: zero-length, <=2.0s, exact 2.0s boundary, 2.01s overlap, nested, reversed, unsorted
+        raw_pairs = [
+            (100.0, 100.0),
+            (100.0, 102.0),
+            (100.0, 102.01),
+            (100.0, 102.01),
+            (110.0, 115.0),
+            (113.0, 120.0),  # overlap exactly 2.0s -> NOT overlapping
+            (112.99, 120.0),  # overlap 2.01s -> overlapping with (110, 115) and (113, 120)
+            (150.0, 140.0),  # reversed timestamps
+            (200.0, 300.0),  # long outer interval
+            (210.0, 211.5),  # nested short <=2.0s -> NOT overlapping
+            (220.0, 222.5),  # nested >2.0s -> overlapping with (200, 300)
+            (221.0, 223.5),  # overlapping with both outer and (220, 222.5)
+        ]
+        for _ in range(180):
+            s = round(rng.uniform(0.0, 500.0), 3)
+            dur = round(rng.choice([0.0, 1.0, 2.0, 2.05, 5.0, 25.0, 80.0]), 3)
+            raw_pairs.append((s, s + dur))
+        rng.shuffle(raw_pairs)
+
+        rows = [{"startTs": s, "ts": e} for s, e in raw_pairs]
+        ov, clusters = self.agy_usage.build_overlap_clusters(rows)
+
+        # Reference O(N^2) brute force
+        ref_ov = set()
+        for i in range(len(raw_pairs)):
+            s1, e1 = raw_pairs[i]
+            for j in range(i + 1, len(raw_pairs)):
+                s2, e2 = raw_pairs[j]
+                if min(e1, e2) - max(s1, s2) > 2.0:
+                    ref_ov.add(i)
+                    ref_ov.add(j)
+        self.assertEqual(ov, ref_ov)
+        self.assertEqual(sum(len(c[2]) for c in clusters), len(rows))
+
+        # Performance regression guard on 2,500 intervals (must stay well under 0.5s)
+        big_rows = [{"startTs": float(i * 3), "ts": float(i * 3 + 4 + (i % 6))} for i in range(2500)]
+        t0 = time.perf_counter()
+        big_ov, big_cl = self.agy_usage.build_overlap_clusters(big_rows)
+        elapsed = time.perf_counter() - t0
+        self.assertGreater(len(big_ov), 0)
+        self.assertGreater(len(big_cl), 0)
+        self.assertLess(elapsed, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
