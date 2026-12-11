@@ -1484,8 +1484,94 @@ def run_backfill():
     )
 
 
+def _resets_at_differs(r_a, r_b, thresh=120.0):
+    """Return True if two non-empty resetsAt timestamps differ by more than `thresh` seconds."""
+    if not r_a or not r_b or r_a == r_b:
+        return False
+    ep_a = parse_iso_epoch(r_a)
+    ep_b = parse_iso_epoch(r_b)
+    if ep_a is not None and ep_b is not None:
+        return abs(ep_a - ep_b) > float(thresh)
+    return True
+
+
+def _find_pool_excursion_spans(rows, pool_key):
+    """Identify `(t_start, t_end)` time spans of sandwiched foreign-account excursions for one weekly pool."""
+    chron = []
+    for idx, r in enumerate(rows):
+        pw = (r.get("pools") or {}).get(pool_key) or {}
+        if pw.get("start") is None:
+            continue
+        res_s = str(pw.get("resetsAt") or "").strip()
+        ep = parse_iso_epoch(res_s) if res_s else None
+        if ep is None:
+            continue
+        t_ep = _turn_epoch(r)
+        if t_ep is None:
+            continue
+        chron.append((t_ep, idx, ep))
+    if len(chron) < 3:
+        return []
+    chron.sort()
+
+    runs = []  # [ep, t_start, t_end, [idxs]]
+    for t_ep, idx, ep in chron:
+        if not runs or abs(ep - runs[-1][0]) > 120.0:
+            runs.append([ep, t_ep, t_ep, [idx]])
+        else:
+            runs[-1][2] = max(runs[-1][2], t_ep)
+            runs[-1][3].append(idx)
+
+    if len(runs) < 3:
+        return []
+
+    exc_spans = []
+    dropped = [False] * len(runs)
+    for k in range(2, len(runs)):
+        ep_k, tk_start, _, idxs_k = runs[k]
+        if len(idxs_k) < 2:
+            if k != len(runs) - 1:
+                continue
+            # Reject a single-row tail anchor whose resetsAt already expired (>1h past)
+            if ep_k < tk_start - 3600.0:
+                continue
+        for j in range(k - 2, -1, -1):
+            if dropped[j]:
+                continue
+            ep_j, _, _, idxs_j = runs[j]
+            if len(idxs_j) < 2:
+                continue
+            if abs(ep_k - ep_j) <= 120.0:
+                for m in range(j + 1, k):
+                    if not dropped[m]:
+                        dropped[m] = True
+                        exc_spans.append((runs[m][1] - 5.0, runs[m][2] + 5.0))
+                break
+    return exc_spans
+
+
+def _find_ledger_excursion_indices(rows):
+    """Identify row indices belonging to temporary foreign-account resetsAt excursions in `rows`."""
+    if not rows:
+        return set()
+    exc_spans = _find_pool_excursion_spans(rows, "gemini_weekly") + _find_pool_excursion_spans(
+        rows, "claude_gpt_weekly"
+    )
+    if not exc_spans:
+        return set()
+    exc_idxs = set()
+    for idx, r in enumerate(rows):
+        t_ep = _turn_epoch(r)
+        if t_ep is None:
+            continue
+        if any(a <= t_ep <= b for a, b in exc_spans):
+            exc_idxs.add(idx)
+    return exc_idxs
+
+
 def annotate_pool_anomalies(rows):
     """Classify turn-level resets vs rollbacks across chronological turns."""
+    excursion_indices = _find_ledger_excursion_indices(rows)
     ordered = []
     for idx, r in enumerate(rows):
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0
@@ -1498,8 +1584,27 @@ def annotate_pool_anomalies(rows):
     win_epoch = {pk: 0 for pk in POOL_KEYS}
     prev_end_ep = {}
 
-    for e_ep, s_ep, _idx, r in ordered:
+    for e_ep, s_ep, idx, r in ordered:
         pools = r.get("pools") or {}
+        is_exc = idx in excursion_indices
+        r["_is_excursion"] = is_exc
+        if is_exc:
+            for pk in POOL_KEYS:
+                p = pools.get(pk)
+                if not isinstance(p, dict) or p.get("start") is None or p.get("end") is None:
+                    continue
+                r_at = str(p.get("resetsAt") or "")
+                prev_r_at = cur_resets_at.get(pk)
+                p["_is_excursion"] = True
+                p["_between_reset"] = _resets_at_differs(r_at, prev_r_at)
+                p["_mid_reset"] = False
+                p["_false_reset"] = False
+                p["_stale_start"] = False
+                p["_win_epoch"] = win_epoch[pk]
+            r["_any_mid_reset"] = False
+            r["_any_false_reset"] = False
+            continue
+
         any_mid_reset = False
         any_false_reset = False
 
@@ -1518,7 +1623,7 @@ def annotate_pool_anomalies(rows):
             r_changed = bool(
                 prev_r_at
                 and r_at
-                and (r_at != prev_r_at)
+                and _resets_at_differs(r_at, prev_r_at)
                 and not ((prev_hw or 0.0) <= 1e-6 and s_val <= 1e-6 and e_val <= 1e-6)
             )
 
@@ -1736,7 +1841,9 @@ def _is_quiet_golden_interval(
     return True
 
 
-def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w):
+def _collect_isolated_transcript_golden_samples(
+    rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w, excursion_indices=None
+):
     """
     Collect high-confidence golden samples from isolated `transcript_only` turns using
     1-minute monitor plateaus (requires >=2 flat pre-ticks and >=3 flat post-ticks).
@@ -1756,8 +1863,9 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
             intervals_by_pool[is_3p].append((float(st), float(et), i))
 
     collected = {}
+    exc_set = excursion_indices or set()
     for idx, r in enumerate(rows):
-        if r.get("status") != "transcript_only":
+        if idx in exc_set or r.get("status") != "transcript_only":
             continue
         tok = r.get("tokens") or {}
         if int(tok.get("searchWebCalls") or 0) > 0 or int(tok.get("errorSteps") or 0) > 0:
@@ -1800,7 +1908,7 @@ def _collect_isolated_transcript_golden_samples(rows, mon_ts, mon_ok, gem_ratio,
             continue
         r_pre = ((mb1.get("resets") or {}).get(kw)) or ""
         r_post = ((ma0.get("resets") or {}).get(kw)) or ""
-        if r_pre != r_post:
+        if _resets_at_differs(r_pre, r_post) or (bool(r_pre) != bool(r_post)):
             continue
         if any(
             any("reset" in str(ev) or "stale" in str(ev) for ev in (x.get("events") or []))
@@ -1895,6 +2003,96 @@ def _detect_rate_regime_shift(samples):
     }
 
 
+def _detect_active_gem_has_5h(
+    rows, monitor_rows=None, clean_rows=None, excursion_indices=None, gem_cal=False, gem_n=0
+):
+    """Return True if the active Gemini subscription tier uses a 5h+weekly dual pool.
+
+    Inspects the last 7 days of non-excursion monitor/ledger history (not only the latest
+    20 ticks) so an unrecovered temporary `weekly_only` entitlement outage or post-5h-reset
+    idle span cannot trick calibration into accepting degraded weekly-only rate spikes.
+    """
+    if gem_cal and int(gem_n or 0) >= 3:
+        return True
+
+    mon_src = []
+    if clean_rows:
+        mon_src = [m for m in clean_rows if isinstance(m, dict) and not m.get("excursion")]
+    elif monitor_rows:
+        mon_src = [
+            m
+            for m in monitor_rows
+            if isinstance(m, dict) and m.get("ok") and m.get("billingMode") != "paygo"
+        ]
+    if mon_src:
+        mon_ts_vals = [float(m.get("ts") or 0.0) for m in mon_src if m.get("ts") is not None]
+        mon_cutoff = (max(mon_ts_vals) - 7.0 * 86400.0) if mon_ts_vals else None
+        for t in reversed(mon_src):
+            ts_val = t.get("ts")
+            if mon_cutoff is not None and ts_val is not None and float(ts_val) < mon_cutoff:
+                continue
+            if (t.get("resets") or {}).get("g5") or float(t.get("g5") or 0.0) > 1e-6:
+                return True
+
+    exc_set = excursion_indices or set()
+    row_ts_vals = [
+        ep
+        for idx, r in enumerate(rows or [])
+        if idx not in exc_set and not r.get("_is_excursion")
+        for ep in (_turn_epoch(r),)
+        if ep is not None
+    ]
+    row_cutoff = (max(row_ts_vals) - 7.0 * 86400.0) if row_ts_vals else None
+    for idx, r in enumerate(rows or []):
+        if idx in exc_set or r.get("_is_excursion") or r.get("status") != "ok":
+            continue
+        t_ep = _turn_epoch(r)
+        if row_cutoff is not None and t_ep is not None and t_ep < row_cutoff:
+            continue
+        pools = r.get("pools") or {}
+        pw = pools.get("gemini_weekly") or {}
+        if pw.get("start") is None or pw.get("_between_reset") or pw.get("_mid_reset"):
+            continue
+        by_m = split_turn_steps_by_model(r)
+        models_in_row = list(by_m.keys()) if by_m else [str(r.get("model") or "auto")]
+        if not any(not is_third_party_model(mk) for mk in models_in_row):
+            continue
+        p5 = pools.get("gemini_5h") or {}
+        if p5.get("start") is not None and p5.get("end") is not None:
+            return True
+    return False
+
+
+def _is_weekly_only_rate_outlier(model_name, val, regular_samples, golden_samples, rate_preset="none"):
+    """Reject extreme (>20x) weekly-only calibration spikes relative to same-family samples or preset."""
+    if val <= 0.0:
+        return False
+    m = str(model_name or "").strip()
+    parts = m.split("-")
+    fam_prefix = ("-".join(parts[:3]) + "-") if len(parts) >= 3 else ""
+
+    ref_vals = []
+    for src in (golden_samples, regular_samples):
+        for k, pts in (src or {}).items():
+            if is_third_party_model(k):
+                continue
+            if k == m or (fam_prefix and k.startswith(fam_prefix)):
+                for pt in pts:
+                    v = float(pt[1]) if isinstance(pt, (tuple, list)) else float(pt)
+                    if v > 1e-6:
+                        ref_vals.append(v)
+    if ref_vals:
+        med = _robust_median(ref_vals)
+        if med and med > 1e-6 and (val > 20.0 * med or val < med / 20.0):
+            return True
+
+    if rate_preset and rate_preset != "none":
+        prior = lookup_preset_model_rate(m, rate_preset=rate_preset)
+        if prior and prior > 1e-6 and (val > 20.0 * prior or val < prior / 20.0):
+            return True
+    return False
+
+
 def calibrate_weekly_model_rates(
     rows,
     overlapping_indices,
@@ -1914,8 +2112,10 @@ def calibrate_weekly_model_rates(
         (returning piecewise rate schedules when `return_schedules=True`), and runs Pass-2
         residual solver for clean mixed-model turns.
     """
+    gem_n = 0
+    gem_cal = False
     if gem_ratio is None:
-        gem_ratio, _, _ = estimate_five_h_ratio(
+        gem_ratio, gem_n, gem_cal = estimate_five_h_ratio(
             rows, monitor_rows=monitor_rows, pool="gemini", clean_rows=clean_rows
         )
     gem_5h_to_w = 1.0 / float(gem_ratio)
@@ -1927,7 +2127,8 @@ def calibrate_weekly_model_rates(
             (
                 m
                 for m in monitor_rows
-                if m.get("ok")
+                if isinstance(m, dict)
+                and m.get("ok")
                 and m.get("billingMode") != "paygo"
                 and m.get("gw") is not None
                 and m.get("ts") is not None
@@ -1936,12 +2137,25 @@ def calibrate_weekly_model_rates(
         )
         mon_ts = [float(m["ts"]) for m in mon_ok]
 
+    excursion_indices = _find_ledger_excursion_indices(rows) | {
+        i for i, r in enumerate(rows or []) if isinstance(r, dict) and r.get("_is_excursion")
+    }
+    active_gem_has_5h = _detect_active_gem_has_5h(
+        rows,
+        monitor_rows=monitor_rows,
+        clean_rows=clean_rows,
+        excursion_indices=excursion_indices,
+        gem_cal=gem_cal,
+        gem_n=gem_n,
+    )
+    active_preset = get_rate_preset()
+
     regular_samples = {}
     golden_samples = {}
     pass2_candidates = []
 
     for idx, r in enumerate(rows):
-        if idx in overlapping_indices or r.get("status") != "ok":
+        if idx in overlapping_indices or idx in excursion_indices or r.get("status") != "ok":
             continue
         if r.get("_any_mid_reset"):
             continue
@@ -1965,7 +2179,7 @@ def calibrate_weekly_model_rates(
         if is_third_party_model(m):
             p5 = pools.get("claude_gpt_5h") or {}
             pw = pools.get("claude_gpt_weekly") or {}
-            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("start") is None:
+            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("_between_reset") or pw.get("start") is None:
                 continue
             dw = float(pw.get("delta") or 0.0)
             if dw < 0.0:
@@ -1981,7 +2195,14 @@ def calibrate_weekly_model_rates(
         else:
             p5 = pools.get("gemini_5h") or {}
             pw = pools.get("gemini_weekly") or {}
-            if p5.get("_mid_reset") or p5.get("_false_reset") or pw.get("_false_reset"):
+            if (
+                p5.get("_mid_reset")
+                or p5.get("_false_reset")
+                or p5.get("_between_reset")
+                or pw.get("_mid_reset")
+                or pw.get("_false_reset")
+                or pw.get("_between_reset")
+            ):
                 continue
             if pw.get("start") is None:
                 continue
@@ -2002,10 +2223,12 @@ def calibrate_weekly_model_rates(
                     mon_ts, mon_ok, is_3p=False, weekly_only=False
                 ):
                     golden_samples.setdefault(m, []).append((sample_ts, val))
-            else:
+            elif not active_gem_has_5h:
                 if dw < 0.0:
                     continue
                 val = dw / eq1m
+                if _is_weekly_only_rate_outlier(m, val, regular_samples, golden_samples, rate_preset=active_preset):
+                    continue
                 regular_samples.setdefault(m, []).append((sample_ts, val))
                 if _is_quiet_golden_interval(
                     s_ep, e_ep, pw.get("start"), pw.get("end"), None, None,
@@ -2046,6 +2269,9 @@ def calibrate_weekly_model_rates(
             continue
 
         is_3p_m = is_third_party_model(m)
+        cluster_tags = {idx for idx, _ in items}
+        if cluster_tags & excursion_indices:
+            continue
         pk5 = "claude_gpt_5h" if is_3p_m else "gemini_5h"
         pkw = "claude_gpt_weekly" if is_3p_m else "gemini_weekly"
 
@@ -2101,8 +2327,10 @@ def calibrate_weekly_model_rates(
                 s_ep, e_ep, s_wk, e_wk, s_5h, e_5h, mon_ts, mon_ok, is_3p=False, weekly_only=False
             ):
                 golden_samples.setdefault(m, []).append((c_ts, val))
-        else:
+        elif not active_gem_has_5h:
             val = c_dw / cluster_eq1m
+            if _is_weekly_only_rate_outlier(m, val, regular_samples, golden_samples, rate_preset=active_preset):
+                continue
             regular_samples.setdefault(m, []).append((c_ts, val))
             if _is_quiet_golden_interval(
                 s_ep, e_ep, s_wk, e_wk, None, None, mon_ts, mon_ok, is_3p=False, weekly_only=True
@@ -2112,7 +2340,7 @@ def calibrate_weekly_model_rates(
     # Merge isolated monitor-verified transcript_only golden samples when hook data is missing
     if mon_ok:
         ts_golden = _collect_isolated_transcript_golden_samples(
-            rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w
+            rows, mon_ts, mon_ok, gem_ratio, gem_5h_to_w, excursion_indices=excursion_indices
         )
         for m, pts in ts_golden.items():
             regular_samples.setdefault(m, []).extend(pts)
@@ -2178,7 +2406,7 @@ def calibrate_weekly_model_rates(
         if is_third_party_model(mu):
             p5 = pools.get("claude_gpt_5h") or {}
             pw = pools.get("claude_gpt_weekly") or {}
-            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("start") is None:
+            if pw.get("_mid_reset") or pw.get("_false_reset") or pw.get("_between_reset") or pw.get("start") is None:
                 continue
             obs_w = float(pw.get("delta") or 0.0)
             if obs_w <= 0.0:
@@ -2195,7 +2423,14 @@ def calibrate_weekly_model_rates(
         else:
             p5 = pools.get("gemini_5h") or {}
             pw = pools.get("gemini_weekly") or {}
-            if p5.get("_mid_reset") or p5.get("_false_reset") or pw.get("_false_reset"):
+            if (
+                p5.get("_mid_reset")
+                or p5.get("_false_reset")
+                or p5.get("_between_reset")
+                or pw.get("_mid_reset")
+                or pw.get("_false_reset")
+                or pw.get("_between_reset")
+            ):
                 continue
             if pw.get("start") is None:
                 continue
@@ -2214,12 +2449,14 @@ def calibrate_weekly_model_rates(
                         mon_ts, mon_ok, is_3p=False, weekly_only=False
                     ):
                         pass2_golden.setdefault(mu, []).append(val)
-            else:
+            elif not active_gem_has_5h:
                 if dw <= 0.0:
                     continue
                 resid = dw - known_est
                 if resid >= 0.0:
                     val = resid / eq_u
+                    if _is_weekly_only_rate_outlier(mu, val, regular_samples, golden_samples, rate_preset=active_preset):
+                        continue
                     pass2_regular.setdefault(mu, []).append(val)
                     if _is_quiet_golden_interval(
                         s_ep, e_ep, pw.get("start"), pw.get("end"), None, None,
@@ -2442,6 +2679,9 @@ def summarize_period(
 
         if r.get("status") == "long_gap":
             long_gap_count += 1
+            continue
+
+        if r.get("_is_excursion"):
             continue
 
         if r.get("_any_false_reset"):
@@ -2980,10 +3220,12 @@ def apply_local_token_correction(
         nc["window_resets"] = dict(c.get("window_resets") or {})
         nc["reset_flags"] = dict(c.get("reset_flags") or {})
         dgw = float(nc.get("dgw") or 0.0)
-        is_off = bool((nc["pool_gaps"].get("gw") or 0.0) > 300.0 and nc.get("idle"))
+        is_exc_rec = bool(nc.get("excursionRecovery"))
+        is_rpc_gap = bool(nc.get("rpcGap"))
+        is_off = (not is_exc_rec) and (not is_rpc_gap) and bool((nc["pool_gaps"].get("gw") or 0.0) > 300.0 and nc.get("idle"))
         nc["dgw_offline"] = dgw if (dgw > 0.0 and is_off) else 0.0
-        nc["dgw_idle_on"] = dgw if (dgw > 0.0 and nc.get("idle") and not is_off) else 0.0
-        nc["dgw_active"] = dgw if (dgw > 0.0 and not nc.get("idle")) else 0.0
+        nc["dgw_idle_on"] = dgw if (dgw > 0.0 and nc.get("idle") and not is_off and not is_exc_rec) else 0.0
+        nc["dgw_active"] = dgw if (dgw > 0.0 and (not nc.get("idle") or is_exc_rec)) else 0.0
         nc["token_corrected_gw"] = 0.0
         nc["pending_preres_gw"] = 0.0
         out.append(nc)
@@ -2998,17 +3240,19 @@ def apply_local_token_correction(
             else:
                 dg = round(max(0.0, float(ck.get("gw") or 0.0) - float(out[k - 1].get("gw") or 0.0)), 6)
             ck["dgw"] = dg
-            is_off_k = bool((ck["pool_gaps"].get("gw") or 0.0) > 300.0 and ck.get("idle"))
+            is_exc_k = bool(ck.get("excursionRecovery"))
+            is_rpc_k = bool(ck.get("rpcGap"))
+            is_off_k = (not is_exc_k) and (not is_rpc_k) and bool((ck["pool_gaps"].get("gw") or 0.0) > 300.0 and ck.get("idle"))
             ck["dgw_offline"] = dg if (dg > 0.0 and is_off_k) else 0.0
-            ck["dgw_idle_on"] = dg if (dg > 0.0 and ck.get("idle") and not is_off_k) else 0.0
-            ck["dgw_active"] = dg if (dg > 0.0 and not ck.get("idle")) else 0.0
+            ck["dgw_idle_on"] = dg if (dg > 0.0 and ck.get("idle") and not is_off_k and not is_exc_k) else 0.0
+            ck["dgw_active"] = dg if (dg > 0.0 and (not ck.get("idle") or is_exc_k)) else 0.0
 
     # --- Rule B: Live tail un-settled Gemini pre-reservation correction ---
     tail_ts = float(out[-1]["ts"])
     seg_start = len(out) - 1
     while seg_start > 0:
         wr = out[seg_start]["window_resets"]
-        if wr.get("gw"):
+        if wr.get("gw") or out[seg_start].get("excursionRecovery"):
             break
         if wr.get("g5"):
             gap = float(out[seg_start]["ts"]) - float(out[seg_start - 1]["ts"])
@@ -3171,7 +3415,8 @@ def apply_local_token_correction(
                     and (int(seg[-1].get("localActive") or 0) == 0 or local_since > 0.01)
                     and float(seg[-1]["gw"]) > gw_before + local_since + 0.05
                 ):
-                    max_pre = max(min(0.95, ex_tail / pre_unit), net_open_pre_w)
+                    est_pre = min(0.95, ex_tail / pre_unit)
+                    max_pre = min(est_pre, net_open_pre_w) if net_open_pre_w > 0.05 else est_pre
                     stripped_tail = max(gw_before, float(seg[-1]["gw"]) - max_pre)
                     tail_corrected = min(
                         float(seg[-1]["gw"]),

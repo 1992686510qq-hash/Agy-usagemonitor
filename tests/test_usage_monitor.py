@@ -2396,6 +2396,506 @@ class AgyUsageMonitorTests(unittest.TestCase):
         for cid in called_ids:
             self.assertIn(cid, html_ids)
 
+    def test_account_switch_return_and_weekly_only_excursion_isolation(self):
+        am = self.agy_monitor
+        au = self.agy_usage
+        base_ts = 1796500000.0
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        # Account A (Ultra dual-pool): gw reset = 2026-12-13, cw reset = 2026-12-15
+        res_a = {"g5": "2026-12-10T18:00:00Z", "gw": "2026-12-13T00:04:00Z", "c5": "", "cw": "2026-12-15T12:10:25Z"}
+        # Temporary Account B (weekly-only): gw reset = 2026-12-16 (> 12-13), no g5/cw
+        res_b = {"g5": "", "gw": "2026-12-16T02:27:37Z", "c5": "", "cw": ""}
+
+        mon_rows = []
+        # Phase A1: 6 ticks on Account A (gw 10.0 -> 11.0, g5 0.0 -> 4.0, cw 20.0)
+        for i in range(6):
+            mon_rows.append({
+                "ts": base_ts + i * 60.0, "iso": _iso(base_ts + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": round(i * 0.8, 4), "gw": round(10.0 + i * 0.2, 4), "c5": 0.0, "cw": 20.0,
+                "events": [], "resets": dict(res_a),
+            })
+        # Phase B (34h excursion): 12 ticks on Account B spaced 3h apart (gw 0.0 -> 55.0, cw 0.0)
+        t_b = base_ts + 600.0
+        for i in range(12):
+            mon_rows.append({
+                "ts": t_b + i * 10800.0, "iso": _iso(t_b + i * 10800.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": 0.0, "gw": round(i * 5.0, 4), "c5": 0.0, "cw": 0.0,
+                "events": (["reset:gw", "reset:cw"] if i == 0 else []), "resets": dict(res_b),
+            })
+        # Phase A2 (sustained return to Account A): first recovery tick is idle with +0.1% delta
+        t_a2 = t_b + 12 * 10800.0 + 60.0
+        for i in range(6):
+            mon_rows.append({
+                "ts": t_a2 + i * 60.0, "iso": _iso(t_a2 + i * 60.0), "ok": True,
+                "idleSec": (600.0 if i == 0 else 5.0), "localActive": (0 if i == 0 else 1),
+                "g5": round(0.4 if i >= 2 else 0.0, 4),
+                "gw": round(11.1 if i < 2 else 11.2, 4),
+                "c5": 0.0, "cw": 20.0,
+                "events": [], "resets": dict(res_a),
+            })
+
+        clean = am.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        self.assertEqual(len(clean), len(mon_rows))
+        # Excursion ticks flagged explicitly; recovery tick never treated as 34h offline sleep
+        for idx in range(6, 18):
+            self.assertTrue(clean[idx]["excursion"])
+            self.assertFalse(clean[idx]["offline_gap"])
+        self.assertFalse(clean[18]["excursion"])
+        self.assertTrue(clean[18]["excursionRecovery"])
+        self.assertFalse(clean[18]["offline_gap"])
+        self.assertEqual(clean[18]["gap_sec"], 0.0)
+        self.assertEqual(clean[18]["pool_gaps"]["gw"], 0.0)
+
+        # Account A restored cleanly at tail instead of staying locked on Account B
+        self.assertAlmostEqual(clean[-1]["gw"], 11.2, places=4)
+        self.assertAlmostEqual(clean[-1]["cw"], 20.0, places=4)
+        self.assertEqual(clean[-1]["resets"]["gw"], res_a["gw"])
+        self.assertEqual(clean[-1]["resets"]["cw"], res_a["cw"])
+
+        # Sandwiched +55% excursion on Account B must not inflate Account A's weekly sum or offline spend
+        summ = am.summarize_clean_rows(mon_rows, clean)
+        self.assertAlmostEqual(summ["pool_up"]["gw"], 1.2, places=4)
+        self.assertAlmostEqual(summ["pool_up"]["cw"], 0.0, places=4)
+        self.assertAlmostEqual(summ["offline_gw_up"], 0.0, places=5)
+        self.assertAlmostEqual(summ["online_idle_gw_up"], 0.0, places=5)
+
+        # Recovery tick must NOT generate a fake 34h sleep burst in externalBursts
+        corr, _ = au.apply_local_token_correction(clean, [], {}, five_h_to_weekly=0.25)
+        bursts = self.dashboard_data._build_external_bursts(corr, [], weekly_rates={})
+        self.assertFalse(any(b["kind"] == "offline" for b in bursts))
+
+        # Active week start resolves to Account A (2026-12-13 - 7d -> Dec 6)
+        wk_g = au.detect_quota_week_start([], datetime(2026, 12, 5), monitor_rows=mon_rows, pool_key="gemini_weekly", clean_rows=clean)
+        self.assertEqual((wk_g.month, wk_g.day), (12, 6))
+
+        # Ledger calibration: foreign weekly_only excursion + _between_reset spike must NOT poison Ultra rates
+        ledger = [
+            {
+                "ts": base_ts + 150.0, "startTs": base_ts + 120.0,
+                "startIso": _iso(base_ts + 120.0), "endIso": _iso(base_ts + 150.0),
+                "conversationId": "a1", "model": "gemini-4-hydrogen-xhigh", "status": "ok",
+                "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 0.8, "end": 1.05, "delta": 0.25, "reset": False, "resetsAt": res_a["g5"]},
+                    "gemini_weekly": {"start": 10.2, "end": 10.2625, "delta": 0.0625, "reset": False, "resetsAt": res_a["gw"]},
+                },
+            },
+            {
+                "ts": base_ts + 250.0, "startTs": base_ts + 220.0,
+                "startIso": _iso(base_ts + 220.0), "endIso": _iso(base_ts + 250.0),
+                "conversationId": "a2", "model": "gemini-4-hydrogen-xhigh", "status": "ok",
+                "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 1.6, "end": 1.85, "delta": 0.25, "reset": False, "resetsAt": res_a["g5"]},
+                    "gemini_weekly": {"start": 10.4, "end": 10.4625, "delta": 0.0625, "reset": False, "resetsAt": res_a["gw"]},
+                },
+            },
+            {
+                "ts": t_b + 80.0, "startTs": t_b + 60.0,
+                "startIso": _iso(t_b + 60.0), "endIso": _iso(t_b + 80.0),
+                "conversationId": "b1", "model": "gemini-4-hydrogen-high", "status": "ok",
+                "tokens": {"input": 17_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {"gemini_5h": {"start": None, "end": None, "delta": 0.0}, "gemini_weekly": {"start": 0.0, "end": 25.0, "delta": 25.0, "reset": False, "resetsAt": res_b["gw"]}},
+            },
+            {
+                "ts": t_b + 200.0, "startTs": t_b + 170.0,
+                "startIso": _iso(t_b + 170.0), "endIso": _iso(t_b + 200.0),
+                "conversationId": "b2", "model": "gemini-4-hydrogen-high", "status": "ok",
+                "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {"gemini_5h": {"start": None, "end": None, "delta": 0.0}, "gemini_weekly": {"start": 25.0, "end": 55.0, "delta": 30.0, "reset": False, "resetsAt": res_b["gw"]}},
+            },
+            {
+                "ts": t_a2 + 150.0, "startTs": t_a2 + 120.0,
+                "startIso": _iso(t_a2 + 120.0), "endIso": _iso(t_a2 + 150.0),
+                "conversationId": "a3", "model": "gemini-4-neon-xhigh", "status": "ok",
+                "tokens": {"input": 400_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 0.2, "delta": 0.2, "reset": False, "resetsAt": res_a["g5"]},
+                    "gemini_weekly": {"start": 11.1, "end": 11.15, "delta": 0.05, "reset": False, "resetsAt": res_a["gw"]},
+                },
+            },
+        ]
+        au.annotate_pool_anomalies(ledger)
+        self.assertTrue(ledger[2]["_is_excursion"])
+        self.assertTrue(ledger[2]["pools"]["gemini_weekly"]["_between_reset"])
+        self.assertFalse(ledger[4]["pools"]["gemini_weekly"]["_between_reset"])
+        ov, cl = au.build_overlap_clusters(ledger)
+        rates, _ = au.calibrate_weekly_model_rates(
+            ledger, ov, cl, monitor_rows=mon_rows, clean_rows=clean, gem_ratio=4.0
+        )
+        self.assertNotIn("gemini-4-hydrogen-high", rates)
+        self.assertAlmostEqual(rates["gemini-4-hydrogen-xhigh"], 0.0625, places=4)
+        resolved_h_high, _, _ = au.resolve_model_rate("gemini-4-hydrogen-high", rates)
+        self.assertAlmostEqual(resolved_h_high, 0.0625, places=4)
+
+        # Pure weekly_only user still calibrates cleanly in Pass 1 & Pass 2
+        res_wo = {"g5": "", "gw": "2026-12-16T02:27:37Z", "c5": "", "cw": ""}
+        mon_wo = [
+            {
+                "ts": base_ts + i * 60.0, "iso": _iso(base_ts + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": 0.0, "gw": round(5.0 + i * 0.5, 4), "c5": 0.0, "cw": 0.0,
+                "events": [], "resets": dict(res_wo),
+            }
+            for i in range(6)
+        ]
+        clean_wo = am.clean_monitor_timeline(mon_wo, five_h_to_weekly=0.25)
+        ledger_wo = [
+            {
+                "ts": base_ts + 90.0, "startTs": base_ts + 60.0,
+                "startIso": _iso(base_ts + 60.0), "endIso": _iso(base_ts + 90.0),
+                "model": "gemini-4-hydrogen-high", "status": "ok",
+                "tokens": {"input": 250_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {"gemini_5h": {"start": None, "end": None, "delta": 0.0}, "gemini_weekly": {"start": 5.0, "end": 5.5, "delta": 0.5, "reset": False, "resetsAt": res_wo["gw"]}},
+            },
+            {
+                "ts": base_ts + 240.0, "startTs": base_ts + 200.0,
+                "startIso": _iso(base_ts + 200.0), "endIso": _iso(base_ts + 240.0),
+                "model": "gemini-4-neon-high", "status": "ok",
+                "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "billedSteps": 2},
+                "tokenSteps": [
+                    {"step": 1, "model": "gemini-4-hydrogen-high", "in": 250_000, "cache": 0, "out": 0},
+                    {"step": 2, "model": "gemini-4-neon-high", "in": 250_000, "cache": 0, "out": 0},
+                ],
+                "pools": {"gemini_5h": {"start": None, "end": None, "delta": 0.0}, "gemini_weekly": {"start": 5.5, "end": 7.0, "delta": 1.5, "reset": False, "resetsAt": res_wo["gw"]}},
+            },
+        ]
+        au.annotate_pool_anomalies(ledger_wo)
+        self.assertFalse(au._detect_active_gem_has_5h(ledger_wo, monitor_rows=mon_wo, clean_rows=clean_wo))
+        ov_w, cl_w = au.build_overlap_clusters(ledger_wo)
+        rates_w, _ = au.calibrate_weekly_model_rates(ledger_wo, ov_w, cl_w, monitor_rows=mon_wo, clean_rows=clean_wo)
+        self.assertAlmostEqual(rates_w["gemini-4-hydrogen-high"], 2.0, places=4)
+        self.assertAlmostEqual(rates_w["gemini-4-neon-high"], 4.0, places=4)
+
+    def test_ledger_excursion_isolation_in_summarize_period_and_resets_tolerance(self):
+        au = self.agy_usage
+        t0 = datetime(2026, 12, 9, 10, 0, 0).timestamp()
+        r5_a = "2026-12-09T06:00:00Z"
+        rw_a = "2026-12-13T00:04:00Z"
+        rw_a_jitter = "2026-12-13T00:04:05Z"  # 5s server jitter (<= 120s)
+        rw_b = "2026-12-16T02:27:37Z"
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        def _row(dt_sec, g5_s, g5_e, gw_s, gw_e, r5, rw):
+            return {
+                "ts": t0 + dt_sec + 20.0,
+                "startTs": t0 + dt_sec,
+                "startIso": _iso(t0 + dt_sec),
+                "endIso": _iso(t0 + dt_sec + 20.0),
+                "model": "gemini-4-hydrogen-xhigh",
+                "status": "ok",
+                "invocations": 1,
+                "tokens": {"input": 400_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": g5_s, "end": g5_e, "delta": round((g5_e - g5_s) if g5_s is not None else 0.0, 4), "reset": False, "resetsAt": r5},
+                    "gemini_weekly": {"start": gw_s, "end": gw_e, "delta": round(gw_e - gw_s, 4), "reset": False, "resetsAt": rw},
+                },
+            }
+
+        ledger = [
+            _row(0, 0.0, 4.0, 30.0, 31.0, r5_a, rw_a),
+            _row(120, 4.0, 8.0, 31.0, 37.0, r5_a, rw_a_jitter),
+            # Sandwiched foreign weekly_only excursion (+70% gw)
+            _row(600, None, None, 0.0, 25.0, "", rw_b),
+            _row(720, None, None, 25.0, 50.0, "", rw_b),
+            _row(840, None, None, 50.0, 70.0, "", rw_b),
+            # Sustained return to Account A (37.0 -> 43.0 -> 50.0)
+            _row(3600, 0.0, 4.0, 37.0, 43.0, r5_a, rw_a),
+            _row(3720, 4.0, 8.0, 43.0, 50.0, r5_a, rw_a),
+        ]
+        au.annotate_pool_anomalies(ledger)
+        # 5s resetsAt jitter must NOT create a false _between_reset
+        self.assertFalse(ledger[1]["pools"]["gemini_weekly"]["_between_reset"])
+        self.assertEqual(ledger[1]["pools"]["gemini_weekly"]["_win_epoch"], 0)
+        # Excursion rows flagged and recovery row keeps _win_epoch == 0, _between_reset == False
+        self.assertTrue(all(ledger[i]["_is_excursion"] for i in (2, 3, 4)))
+        self.assertFalse(ledger[5]["pools"]["gemini_weekly"]["_between_reset"])
+        self.assertEqual(ledger[5]["pools"]["gemini_weekly"]["_win_epoch"], 0)
+
+        summ = au.summarize_period(
+            ledger, datetime.fromtimestamp(t0 - 60.0), {"gemini-4-hydrogen-xhigh": 0.0625}
+        )
+        self.assertAlmostEqual(summ["active_gw"], 20.0, places=3)
+        self.assertAlmostEqual(summ["span_gw"], 20.0, places=3)
+
+        # Pure Claude-pool excursion is also detected by _find_ledger_excursion_indices
+        rcw_a = "2026-12-15T12:10:25Z"
+        rcw_b = "2026-12-18T12:00:00Z"
+        cg_ledger = []
+        for idx, (dt_s, rcw, sv, ev) in enumerate((
+            (0, rcw_a, 10.0, 12.0),
+            (60, rcw_a, 12.0, 14.0),
+            (300, rcw_b, 0.0, 30.0),
+            (360, rcw_b, 30.0, 60.0),
+            (720, rcw_a, 14.0, 16.0),
+            (780, rcw_a, 16.0, 18.0),
+        )):
+            cg_ledger.append({
+                "ts": t0 + dt_s + 10.0, "startTs": t0 + dt_s,
+                "startIso": _iso(t0 + dt_s), "endIso": _iso(t0 + dt_s + 10.0),
+                "model": "claude-opus-5-5-high", "status": "ok",
+                "pools": {"claude_gpt_weekly": {"start": sv, "end": ev, "delta": ev - sv, "reset": False, "resetsAt": rcw}},
+            })
+        self.assertEqual(au._find_ledger_excursion_indices(cg_ledger), {2, 3})
+
+        # Expired single-row tail stale-replica must NOT mark a genuine newer week as an excursion
+        t_wk2 = datetime(2026, 12, 14, 12, 0, 0).timestamp()  # > 1 day past rw_a (Dec 13)
+        expired_tail_ledger = [
+            _row(0, 0.0, 2.0, 30.0, 31.0, r5_a, rw_a),
+            _row(120, 2.0, 4.0, 31.0, 32.0, r5_a, rw_a),
+            _row(t_wk2 - t0, 0.0, 2.0, 0.0, 1.0, "2026-12-14T18:00:00Z", "2026-12-20T00:04:00Z"),
+            _row(t_wk2 - t0 + 120, 2.0, 4.0, 1.0, 2.0, "2026-12-14T18:00:00Z", "2026-12-20T00:04:00Z"),
+            # Single expired stale-replica tail row claiming old Dec 13 reset on Dec 14
+            _row(t_wk2 - t0 + 240, 0.0, 2.0, 32.0, 32.5, r5_a, rw_a),
+        ]
+        self.assertEqual(au._find_ledger_excursion_indices(expired_tail_ledger), set())
+
+    def test_active_gem_has_5h_during_unrecovered_outage_and_weekly_only_outlier_guard(self):
+        au = self.agy_usage
+        am = self.agy_monitor
+        t0 = datetime(2026, 12, 8, 12, 0, 0).timestamp()
+        res_dual = {"g5": "2026-12-08T18:00:00Z", "gw": "2026-12-13T00:04:00Z", "c5": "", "cw": ""}
+        res_outage = {"g5": "", "gw": "2026-12-16T02:27:37Z", "c5": "", "cw": ""}
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        # 30 ticks of dual-pool history followed by 30 ticks of UNRECOVERED weekly_only outage
+        mon_rows = [
+            {
+                "ts": t0 + i * 60.0, "iso": _iso(t0 + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": round(1.0 + i * 0.1, 4), "gw": round(10.0 + i * 0.025, 4), "c5": 0.0, "cw": 0.0,
+                "events": [], "resets": dict(res_dual),
+            }
+            for i in range(30)
+        ] + [
+            {
+                "ts": t0 + 3600.0 + i * 60.0, "iso": _iso(t0 + 3600.0 + i * 60.0), "ok": True,
+                "idleSec": 5.0, "localActive": 1,
+                "g5": 0.0, "gw": round(i * 2.0, 4), "c5": 0.0, "cw": 0.0,
+                "events": (["reset:gw"] if i == 0 else []), "resets": dict(res_outage),
+            }
+            for i in range(30)
+        ]
+        clean = am.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+
+        ledger = [
+            {
+                "ts": t0 + 120.0, "startTs": t0 + 90.0, "startIso": _iso(t0 + 90.0), "endIso": _iso(t0 + 120.0),
+                "model": "gemini-4-hydrogen-xhigh", "status": "ok",
+                "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 1.0, "end": 1.25, "delta": 0.25, "reset": False, "resetsAt": res_dual["g5"]},
+                    "gemini_weekly": {"start": 10.0, "end": 10.0625, "delta": 0.0625, "reset": False, "resetsAt": res_dual["gw"]},
+                },
+            },
+            {
+                "ts": t0 + 4000.0, "startTs": t0 + 3970.0, "startIso": _iso(t0 + 3970.0), "endIso": _iso(t0 + 4000.0),
+                "model": "gemini-4-hydrogen-high", "status": "ok",
+                "tokens": {"input": 500_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": None, "end": None, "delta": 0.0},
+                    "gemini_weekly": {"start": 10.0, "end": 40.0, "delta": 30.0, "reset": False, "resetsAt": res_outage["gw"]},
+                },
+            },
+        ]
+        au.annotate_pool_anomalies(ledger)
+        self.assertTrue(au._detect_active_gem_has_5h(ledger, monitor_rows=mon_rows, clean_rows=clean))
+        ov, cl = au.build_overlap_clusters(ledger)
+        rates, _ = au.calibrate_weekly_model_rates(
+            ledger, ov, cl, monitor_rows=mon_rows, clean_rows=clean, gem_ratio=4.0
+        )
+        self.assertNotIn("gemini-4-hydrogen-high", rates)
+        self.assertAlmostEqual(rates["gemini-4-hydrogen-xhigh"], 0.0625, places=4)
+
+        # Second-layer >20x outlier guard blocks a 60%/1M spike even if active_gem_has_5h is False
+        self.assertTrue(
+            au._is_weekly_only_rate_outlier(
+                "gemini-4-hydrogen-high",
+                60.0,
+                {"gemini-4-hydrogen-xhigh": [(t0, 0.0625)]},
+                {},
+            )
+        )
+        self.assertFalse(
+            au._is_weekly_only_rate_outlier(
+                "gemini-4-neon-high",
+                4.0,
+                {"gemini-4-hydrogen-high": [(t0, 2.0)]},
+                {},
+            )
+        )
+
+    def test_denoiser_recovery_flap_permanent_switch_rpc_gap_and_rule_b_partial(self):
+        am = self.agy_monitor
+        au = self.agy_usage
+
+        def _iso(ts_val):
+            return datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+
+        # 1. Bug #5: is_valid_ok_record preserves single-pool empty-resetsAt reset record
+        r_old = "2026-12-13T00:04:00Z"
+        r_new = "2026-12-16T02:27:37Z"
+
+        def _probe_wo(gw_used, gw_res):
+            return (True, "", {"gemini_weekly": {"used": gw_used, "resetsAt": gw_res}}, 10)
+
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(40.0, r_old)):
+            am.run_tick()
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(0.0, "")):
+            rec_reset = am.run_tick()
+        self.assertIn("reset:gw", rec_reset["events"])
+        self.assertTrue(am.is_valid_ok_record(rec_reset))
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(40.0, r_old)):
+            rec_flap = am.run_tick()
+        self.assertIn("stale_replica:gw", rec_flap["events"])
+        self.assertEqual(rec_flap["dgw"], 0.0)
+
+        # 2. A9(a): 2-tick downgrade recovery flap escapes stale_replica within <=2 ticks
+        os.unlink(self.paths.MONITOR_LOG)
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(20.0, r_old)):
+            am.run_tick()
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(0.0, r_new)):
+            rec_deg1 = am.run_tick()
+        self.assertIn("reset:gw", rec_deg1["events"])
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(0.5, r_new)):
+            rec_deg2 = am.run_tick()
+        self.assertEqual(rec_deg2["events"], [])
+        # Two recovery ticks at r_old -> read_last_ok_record breaks out immediately (not waiting 8 ticks)
+        for v_ret in (20.0, 20.1):
+            with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(v_ret, r_old)):
+                am.run_tick()
+        recovered = am.read_last_ok_record(self.paths.MONITOR_LOG)
+        self.assertEqual(recovered["resets"]["gw"], r_old)
+        self.assertAlmostEqual(recovered["gw"], 20.1, places=4)
+        # Third tick at r_old is cleanly accepted without stale_replica
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(20.2, r_old)):
+            rec_clean = am.run_tick()
+        self.assertEqual(rec_clean["events"], [])
+        self.assertAlmostEqual(rec_clean["dgw"], 0.1, places=4)
+
+        # Also verify 5s resetsAt jitter in run_tick does NOT emit false reset:gw
+        with mock.patch.object(am, "probe_antigravity_quota", return_value=_probe_wo(20.3, "2026-12-13T00:04:05Z")):
+            rec_jit = am.run_tick()
+        self.assertEqual(rec_jit["events"], [])
+        self.assertAlmostEqual(rec_jit["dgw"], 0.1, places=4)
+
+        # 3. Bug #4: load_monitor_rows filters non-dict JSON lines and corrupt UTF-8
+        with open(self.paths.MONITOR_LOG, "wb") as f:
+            f.write(b"null\n123\n[]\n\xff\xfe\n")
+            f.write(
+                json.dumps({
+                    "ts": 1796500000.0, "iso": _iso(1796500000.0), "ok": True,
+                    "idleSec": 5.0, "localActive": 1, "g5": 1.0, "gw": 10.0, "c5": 0.0, "cw": 0.0,
+                    "events": [], "resets": {"g5": "", "gw": r_old, "c5": "", "cw": ""},
+                }).encode("utf-8") + b"\n"
+            )
+        loaded_mon = am.load_monitor_rows(self.paths.MONITOR_LOG)
+        self.assertEqual(len(loaded_mon), 1)
+        self.assertTrue(all(isinstance(r, dict) for r in loaded_mon))
+
+        # 4. A9(b): Permanent account switch to an earlier resetsAt splits window cleanly
+        t0 = 1796600000.0
+        res_later = {"g5": "", "gw": "2026-12-20T00:04:00Z", "c5": "", "cw": ""}
+        res_earlier = {"g5": "", "gw": "2026-12-13T00:04:00Z", "c5": "", "cw": ""}
+        sw_rows = [
+            {"ts": t0 + i * 60.0, "iso": _iso(t0 + i * 60.0), "ok": True, "idleSec": 5.0, "localActive": 1,
+             "g5": 0.0, "gw": 30.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": dict(res_later)}
+            for i in range(5)
+        ] + [
+            {"ts": t0 + (5 + i) * 60.0, "iso": _iso(t0 + (5 + i) * 60.0), "ok": True, "idleSec": 5.0, "localActive": 1,
+             "g5": 0.0, "gw": round(10.0 + i * 2.5, 4), "c5": 0.0, "cw": 0.0, "events": [], "resets": dict(res_earlier)}
+            for i in range(5)
+        ]
+        sw_clean = am.clean_monitor_timeline(sw_rows, five_h_to_weekly=0.25)
+        # Prior account watermark MUST remain 30.0 (not flattened to 10.0 by suffix minimum)
+        for i in range(5):
+            self.assertAlmostEqual(sw_clean[i]["gw"], 30.0, places=4)
+        self.assertAlmostEqual(sw_clean[5]["gw"], 10.0, places=4)
+        self.assertAlmostEqual(sw_clean[5]["dgw"], 0.0, places=4)
+        self.assertTrue(sw_clean[5]["window_resets"]["gw"])
+        self.assertFalse(sw_clean[5]["reset_flags"]["gw"])
+        sw_summ = am.summarize_clean_rows(sw_rows, sw_clean)
+        self.assertEqual(sw_summ["reset_counts"]["gw"], 0)
+        self.assertAlmostEqual(sw_summ["pool_up"]["gw"], 10.0, places=4)
+
+        # 5. Active-period RPC failure marks rpcGap=True & offline_gap=False; idle RPC keeps offline_gap=True
+        res_ok = {"g5": "2026-12-10T18:00:00Z", "gw": r_old, "c5": "", "cw": ""}
+        rpc_rows = [
+            {"ts": t0, "iso": _iso(t0), "ok": True, "idleSec": 5.0, "localActive": 1,
+             "g5": 1.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": res_ok},
+        ]
+        for i in range(1, 6):
+            rpc_rows.append({"ts": t0 + i * 60.0, "iso": _iso(t0 + i * 60.0), "ok": False, "err": "quota_unavailable", "idleSec": 10.0, "localActive": 1})
+        rpc_rows.append(
+            {"ts": t0 + 360.0, "iso": _iso(t0 + 360.0), "ok": True, "idleSec": 5.0, "localActive": 2,
+             "g5": 1.04, "gw": 10.01, "c5": 0.0, "cw": 0.0, "events": [], "resets": res_ok}
+        )
+        for i in range(1, 6):
+            rpc_rows.append({"ts": t0 + 360.0 + i * 60.0, "iso": _iso(t0 + 360.0 + i * 60.0), "ok": False, "err": "quota_unavailable", "idleSec": 900.0, "localActive": 0})
+        rpc_rows.append(
+            {"ts": t0 + 720.0, "iso": _iso(t0 + 720.0), "ok": True, "idleSec": 1200.0, "localActive": 0,
+             "g5": 5.04, "gw": 11.01, "c5": 0.0, "cw": 0.0, "events": [], "resets": res_ok}
+        )
+        rpc_clean = am.clean_monitor_timeline(rpc_rows, five_h_to_weekly=0.25)
+        self.assertTrue(rpc_clean[1]["rpcGap"])
+        self.assertFalse(rpc_clean[1]["offline_gap"])
+        self.assertFalse(rpc_clean[2]["rpcGap"])
+        self.assertTrue(rpc_clean[2]["offline_gap"])
+
+        # 6. A9(c): Rule B partial settlement (0.08 <= ex_tail < 0.45) bounded by min(est_pre, net_open_pre_w)
+        # Construct segment with large open=1.78% but partially settled tail ex_tail=0.25% (est_pre=0.333%)
+        rb_clean = [
+            {
+                "ts": t0, "iso": _iso(t0), "g5": 0.0, "gw": 10.0, "raw_g5": 0.0, "raw_gw": 10.0,
+                "dg5": 0.0, "dgw": 0.0, "c5": 0.0, "cw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                "pool_gaps": {"g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "unmatched_preres_open_gw": 0.0, "unmatched_preres_refund_gw": 0.0,
+                "idle": False, "localActive": 1, "resets": res_ok,
+            },
+            {
+                "ts": t0 + 60.0, "iso": _iso(t0 + 60.0), "g5": 4.0, "gw": 12.0, "raw_g5": 4.0, "raw_gw": 12.0,
+                "dg5": 4.0, "dgw": 2.0, "c5": 0.0, "cw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                "pool_gaps": {"g5": 60.0, "gw": 60.0, "c5": 60.0, "cw": 60.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "unmatched_preres_open_gw": 1.78, "unmatched_preres_refund_gw": 0.0,
+                "idle": False, "localActive": 1, "resets": res_ok,
+            },
+            {
+                "ts": t0 + 120.0, "iso": _iso(t0 + 120.0), "g5": 8.0, "gw": 12.25, "raw_g5": 8.0, "raw_gw": 12.25,
+                "dg5": 4.0, "dgw": 0.25, "c5": 0.0, "cw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                "pool_gaps": {"g5": 60.0, "gw": 60.0, "c5": 60.0, "cw": 60.0},
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "reset_flags": {"g5": False, "gw": False, "c5": False, "cw": False},
+                "unmatched_preres_open_gw": 0.0, "unmatched_preres_refund_gw": 0.0,
+                "idle": False, "localActive": 1, "resets": res_ok,
+            },
+        ]
+        rb_ledger = [
+            {
+                "ts": t0 + 115.0, "startTs": t0 + 5.0, "startIso": _iso(t0 + 5.0), "endIso": _iso(t0 + 115.0),
+                "model": "gemini-4-neon-xhigh", "status": "ok",
+                "tokens": {"input": 3_800_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            }
+        ]
+        rb_corr, _ = au.apply_local_token_correction(
+            rb_clean, rb_ledger, {"gemini-4-neon-xhigh": 0.5}, five_h_to_weekly=0.25
+        )
+        # Terminal tick must NOT exhibit a >1.0% artificial spike caused by over-stripping tick 1 by 1.78%
+        self.assertLess(rb_corr[-1]["dgw"], 0.5)
+        self.assertAlmostEqual(rb_corr[-1]["gw"], 11.9167, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
