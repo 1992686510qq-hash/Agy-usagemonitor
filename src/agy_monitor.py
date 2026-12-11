@@ -64,10 +64,15 @@ def get_local_idle_seconds(now_ts):
 
 def is_valid_ok_record(obj):
     """Ignore early v0 records where hyphenated IDs were unmapped (all 0.0 and empty resets)."""
+    if not isinstance(obj, dict):
+        return False
     if obj.get("billingMode") == "paygo" or obj.get("extraPools"):
         return True
     resets = obj.get("resets") or {}
     if any(resets.values()):
+        return True
+    evs = obj.get("events") or []
+    if any(str(e).startswith(("reset:", "rollback:", "stale_replica:")) for e in evs):
         return True
     return any(float(obj.get(k) or 0.0) > 0.0 for k in ("g5", "gw", "c5", "cw"))
 
@@ -105,11 +110,15 @@ def read_last_ok_record(monitor_log=MONITOR_LOG):
                 break
         if stale_streak == 0:
             return fallback_ok
-        MAX_STALE_SKIP = 8
+        MAX_STALE_SKIP = 4
         if stale_streak >= MAX_STALE_SKIP or stale_streak >= len(ok_rev):
             return fallback_ok
         cand = ok_rev[stale_streak]
-        if stale_streak >= 2 and any(str(e).startswith("reset:") for e in (cand.get("events") or [])):
+        recent_pre_stale = ok_rev[stale_streak : min(len(ok_rev), stale_streak + 5)]
+        if stale_streak >= 2 and any(
+            any(str(e).startswith("reset:") for e in (o.get("events") or []))
+            for o in recent_pre_stale
+        ):
             return fallback_ok
         return cand
     except Exception:
@@ -257,10 +266,15 @@ def run_tick():
                     and p_resets.get(k)
                     and not resets[k]
                 )
+                r_differs = (
+                    abs(cur_r_ep - prev_r_ep) > 120.0
+                    if (cur_r_ep is not None and prev_r_ep is not None)
+                    else (resets[k] != p_resets.get(k))
+                )
                 r_changed = bool(
                     resets[k]
                     and p_resets.get(k)
-                    and resets[k] != p_resets.get(k)
+                    and r_differs
                     and not is_stale_flap
                     and (vals_prev[k] > 1e-6 or vals_cur[k] > 1e-6)
                 )
@@ -317,7 +331,9 @@ def load_monitor_rows(monitor_log=MONITOR_LOG):
                 continue
             try:
                 obj = json.loads(line)
-                if isinstance(obj, dict) and obj.get("ok") is True and not is_valid_ok_record(obj):
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("ok") is True and not is_valid_ok_record(obj):
                     continue
                 rows.append(obj)
             except Exception:
@@ -600,7 +616,7 @@ def _is_phantom_reset_candidate(ok_rows, idx, pk, cur_ep, max_ep, lookahead=20):
             is_new = ep_j is not None and ep_j >= cur_ep - 120.0
             is_old = ep_j is not None and ep_j <= max_ep + 120.0
         else:
-            is_new = ep_j is None and v_j < 1.0
+            is_new = (ep_j is None and v_j < 1.0) or (ep_j is not None and ep_j > max_ep + 120.0)
             is_old = ep_j is not None and ep_j <= max_ep + 120.0 and v_j > 1.0
         if is_new:
             new_cnt += 1
@@ -615,24 +631,104 @@ def _is_phantom_reset_candidate(ok_rows, idx, pk, cur_ep, max_ep, lookahead=20):
     return False
 
 
+def _is_sustained_epoch_return(ok_rows, idx, pk, ep, lookahead=20, min_count=4):
+    """Return True if backward-looking `ep` persists across upcoming ticks (account switch-back vs. transient flap)."""
+    if ep is None:
+        return False
+    end_j = min(len(ok_rows), idx + lookahead)
+    match_cnt = 0
+    other_cnt = 0
+    for j in range(idx, end_j):
+        rj = ok_rows[j]
+        res_j = (rj.get("resets") or {}).get(pk) or ""
+        ep_j = parse_iso_epoch(res_j) if res_j else None
+        if ep_j is not None and abs(ep_j - ep) <= 120.0:
+            match_cnt += 1
+        else:
+            other_cnt += 1
+    return match_cnt >= min_count and match_cnt > other_cnt
+
+
+def _find_sandwiched_excursion_spans(kept, min_anchor_ticks=4):
+    """Identify intermediate `row_idx` sets and `(left_idx, right_idx)` spans from foreign-account excursions."""
+    if not kept:
+        return set(), []
+    runs = []  # [rep_ep, [items]]
+    for item in kept:
+        ep = item[3]
+        if not runs:
+            runs.append([ep, [item]])
+            continue
+        prev_ep = runs[-1][0]
+        same_ep = (
+            (ep is None and prev_ep is None)
+            or (ep is not None and prev_ep is not None and abs(ep - prev_ep) <= 120.0)
+        )
+        if same_ep:
+            runs[-1][1].append(item)
+        else:
+            runs.append([ep, [item]])
+
+    if len(runs) < 3:
+        return set(), []
+
+    exc_indices = set()
+    exc_ranges = []
+    dropped = [False] * len(runs)
+    for k in range(2, len(runs)):
+        ep_k, items_k = runs[k]
+        if ep_k is None or len(items_k) < min_anchor_ticks:
+            continue
+        for j in range(k - 2, -1, -1):
+            if dropped[j]:
+                continue
+            ep_j, items_j = runs[j]
+            if ep_j is None or len(items_j) < min_anchor_ticks:
+                continue
+            if abs(ep_k - ep_j) <= 120.0:
+                any_newly_dropped = False
+                for m in range(j + 1, k):
+                    if not dropped[m]:
+                        dropped[m] = True
+                        any_newly_dropped = True
+                        for it in runs[m][1]:
+                            exc_indices.add(it[0])
+                if any_newly_dropped:
+                    exc_ranges.append((items_j[-1][0], items_k[0][0]))
+                break
+    return exc_indices, exc_ranges
+
+
+def _find_sandwiched_excursion_indices(kept, min_anchor_ticks=4):
+    """Identify intermediate `row_idx` sets from foreign-account excursions before returning to an earlier epoch."""
+    exc_indices, _ = _find_sandwiched_excursion_spans(kept, min_anchor_ticks=min_anchor_ticks)
+    return exc_indices
+
+
 def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     """
     Build a multi-pass denoised, cross-day continuous monitor timeline over valid `ok=True` rows:
       - Filters stale pre-reset replica reads whose `resetsAt` jumped backward (> 120s).
-      - Segments each pool (`g5`, `gw`, `c5`, `cw`) into genuine quota reset windows.
+      - Detects sustained account-switch returns and isolates sandwiched foreign-account excursions.
+      - Segments each pool (`g5`, `gw`, `c5`, `cw`) into genuine quota reset windows (and account switches).
       - Pass 1: repairs isolated 1-2 tick downward stale-replica dips within each window.
       - Pass 1.5: pairs Gemini `(g5, gw)` pre-reservation opens with delayed rollbacks via
         `inv = gw - ratio * g5` so settled real spend is restored to its true origin tick.
       - Pass 2 & 3: applies suffix minimum and active-aware anchor alignment within each window.
     """
-    ok_rows = [
-        r
-        for r in rows
-        if isinstance(r, dict)
-        and r.get("ok")
-        and r.get("billingMode") != "paygo"
-        and is_valid_ok_record(r)
-    ]
+    ok_rows = []
+    has_failed_before = []
+    saw_failed = False
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        if r.get("ok"):
+            if r.get("billingMode") != "paygo" and is_valid_ok_record(r):
+                ok_rows.append(r)
+                has_failed_before.append(saw_failed)
+                saw_failed = False
+        else:
+            saw_failed = True
     if not ok_rows:
         return []
 
@@ -640,10 +736,11 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     pool_keys = ("g5", "gw", "c5", "cw")
     per_pool_data = {pk: [None] * n_rows for pk in pool_keys}
     win_data = {}
+    win_is_switch = {}
 
-    # Stage A: stale-replica filtering, window splitting, and Pass-1 dip repair
+    # Stage A: stale-replica filtering, sustained account-switch recovery, window splitting, and Pass-1 dip repair
+    kept_by_pool = {}
     for pk in pool_keys:
-        win_thresh = 120.0
         max_ep = None
         retired_ep = None
         kept = []  # (row_idx, ts, val, reset_ep, raw_reset_flag, res_s)
@@ -657,8 +754,12 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                 if (max_ep is not None and ep < max_ep - 120.0) or (
                     retired_ep is not None and ep <= retired_ep + 120.0
                 ):
-                    continue
-                if max_ep is not None and ep > max_ep + 120.0:
+                    if _is_sustained_epoch_return(ok_rows, idx, pk, ep):
+                        max_ep = ep
+                        retired_ep = None
+                    else:
+                        continue
+                elif max_ep is not None and ep > max_ep + 120.0:
                     if _is_phantom_reset_candidate(ok_rows, idx, pk, ep, max_ep):
                         continue
                 if max_ep is None or ep > max_ep:
@@ -675,23 +776,59 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
             ev_reset = (f"reset:{pk}" in ev) and (cur_v > 1e-6 or (prev_raw_v is not None and prev_raw_v > 1e-6))
             kept.append((idx, _row_ts(r), cur_v, ep, ev_reset, res_s))
             prev_raw_v = cur_v
+        kept_by_pool[pk] = kept
+
+    gem_exc, gem_ranges = _find_sandwiched_excursion_spans(kept_by_pool.get("gw") or [])
+    cg_exc, cg_ranges = _find_sandwiched_excursion_spans(kept_by_pool.get("cw") or [])
+    exc_by_pool = {"gw": gem_exc, "g5": gem_exc, "cw": cg_exc, "c5": cg_exc}
+    exc_span_by_pool = {
+        "gw": set(gem_exc),
+        "g5": set(gem_exc),
+        "cw": set(cg_exc),
+        "c5": set(cg_exc),
+    }
+    for left_idx, right_idx in gem_ranges:
+        for m in range(left_idx + 1, right_idx):
+            exc_span_by_pool["gw"].add(m)
+            exc_span_by_pool["g5"].add(m)
+    for left_idx, right_idx in cg_ranges:
+        for m in range(left_idx + 1, right_idx):
+            exc_span_by_pool["cw"].add(m)
+            exc_span_by_pool["c5"].add(m)
+    exc_span_union = exc_span_by_pool["gw"] | exc_span_by_pool["cw"]
+
+    for pk in pool_keys:
+        win_thresh = 120.0
+        kept = kept_by_pool.get(pk) or []
+        exc_set = exc_by_pool.get(pk) or set()
+        if exc_set and kept:
+            kept = [item for item in kept if item[0] not in exc_set]
 
         if not kept:
             win_data[pk] = []
+            win_is_switch[pk] = []
             continue
 
         windows = []
+        win_switch_flags = []
         cur_win = []
+        cur_win_switch = False
         prev_ep = None
         prev_v = None
         for item in kept:
             idx, ts_val, v, ep, ev_reset, res_s = item
             is_win_reset = False
+            is_account_switch = False
             is_stale_bounce_drop = False
             if cur_win:
                 if ep is not None and prev_ep is not None:
                     if (ep - prev_ep) > win_thresh and (prev_v > 1e-6 and v < prev_v - 1e-6):
                         is_win_reset = True
+                    elif (prev_ep - ep) > win_thresh:
+                        # Sustained permanent switch to an earlier resetsAt epoch: split window
+                        # so Pass-2 suffix minimum never flattens the prior account's watermark.
+                        is_win_reset = True
+                        is_account_switch = True
                 elif ep is None and prev_v is not None and (
                     (prev_v > 3.0 and v < 1.0)
                     or (pk in ("g5", "c5") and ev_reset and prev_v > 0.1 and v < 0.1)
@@ -726,7 +863,9 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                 continue
             if is_win_reset:
                 windows.append(cur_win)
+                win_switch_flags.append(cur_win_switch)
                 cur_win = [item]
+                cur_win_switch = is_account_switch
             else:
                 cur_win.append(item)
             if ep is not None:
@@ -734,6 +873,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
             prev_v = v
         if cur_win:
             windows.append(cur_win)
+            win_switch_flags.append(cur_win_switch)
 
         v1_windows = []
         for w in windows:
@@ -769,6 +909,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                 i += 1
             v1_windows.append((w, v1))
         win_data[pk] = v1_windows
+        win_is_switch[pk] = win_switch_flags
 
     # Stage B: Pass 1.5 joint Gemini invariant pairing
     preres_paired_flags, unmatched_preres_open_gw, unmatched_preres_refund_gw = (
@@ -776,15 +917,20 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     )
 
     # Stage C: Pass 2 suffix minimum and Pass 3 active-aware anchor alignment
+    exc_recovery_flags = [False] * n_rows
     for pk in pool_keys:
         v1_windows = win_data.get(pk) or []
+        switch_flags = win_is_switch.get(pk) or []
+        exc_span_pk = exc_span_by_pool.get(pk) or set()
         if not v1_windows:
             continue
 
         last_clean_v = 0.0
         last_ts = None
+        last_orig_idx = None
         for wi, (w, v1) in enumerate(v1_windows):
             wn = len(v1)
+            is_switch_win = bool(switch_flags[wi]) if wi < len(switch_flags) else False
 
             # Pass 2: suffix minimum within window
             smin = [0.0] * wn
@@ -824,20 +970,32 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
             for i, (orig_idx, ts_val, _raw_v, _ep, ev_reset, res_s) in enumerate(w):
                 cv = aligned[i]
                 is_win_reset = wi > 0 and i == 0
+                bridged_exc = (
+                    last_orig_idx is not None
+                    and exc_span_pk
+                    and any(last_orig_idx < m < orig_idx for m in exc_span_pk)
+                )
+                if bridged_exc:
+                    exc_recovery_flags[orig_idx] = True
+
                 if wi == 0 and i == 0:
                     cd = 0.0
                     gap_sec = 0.0
                 elif is_win_reset:
-                    cd = max(0.0, cv)
+                    cd = 0.0 if is_switch_win else max(0.0, cv)
                     gap_sec = max(0.0, ts_val - last_ts) if last_ts is not None else 0.0
                 else:
                     cd = max(0.0, cv - last_clean_v)
                     gap_sec = max(0.0, ts_val - last_ts) if last_ts is not None else 0.0
 
-                reset_flag = is_win_reset
+                if bridged_exc:
+                    gap_sec = 0.0
+
+                reset_flag = is_win_reset and (not is_switch_win)
                 per_pool_data[pk][orig_idx] = (cv, cd, gap_sec, is_win_reset, reset_flag, res_s, win_confirmed)
                 last_clean_v = cv
                 last_ts = ts_val
+                last_orig_idx = orig_idx
 
         last_carry = 0.0
         last_res_s = ""
@@ -857,6 +1015,21 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
         is_pure_idle = _is_row_pure_idle(r)
         g5_t, gw_t, c5_t, cw_t = (per_pool_data[pk][idx] for pk in pool_keys)
         max_gap = max(g5_t[2], gw_t[2], c5_t[2], cw_t[2])
+        is_exc_row = idx in exc_span_union
+        is_exc_rec = exc_recovery_flags[idx]
+        is_rpc_gap = bool(
+            (not is_exc_row)
+            and (not is_exc_rec)
+            and max_gap > 300.0
+            and has_failed_before[idx]
+            and (not is_pure_idle)
+        )
+        is_offline_gap = bool(
+            (not is_exc_row)
+            and (not is_exc_rec)
+            and (not is_rpc_gap)
+            and max_gap > 300.0
+        )
         clean_resets = dict(r.get("resets") or {})
         clean_resets["g5"] = g5_t[5]
         clean_resets["gw"] = gw_t[5]
@@ -879,7 +1052,10 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                 "raw_c5": float(r.get("c5") or 0.0),
                 "raw_cw": float(r.get("cw") or 0.0),
                 "gap_sec": round(max_gap, 1),
-                "offline_gap": max_gap > 300.0,
+                "offline_gap": is_offline_gap,
+                "excursion": is_exc_row,
+                "excursionRecovery": is_exc_rec,
+                "rpcGap": is_rpc_gap,
                 "pool_gaps": {
                     "g5": g5_t[2],
                     "gw": gw_t[2],
@@ -950,6 +1126,8 @@ def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None):
             pool_up[pk] += item[f"d{pk}"]
 
         token_corrected_gw += float(item.get("token_corrected_gw") or 0.0)
+        is_exc_rec = bool(item.get("excursionRecovery"))
+        is_rpc_gap = bool(item.get("rpcGap"))
         if "dgw_active" in item and "dgw_idle_on" in item and "dgw_offline" in item:
             active_gw_up += float(item["dgw_active"] or 0.0)
             online_idle_gw_up += float(item["dgw_idle_on"] or 0.0)
@@ -957,7 +1135,9 @@ def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None):
         else:
             dgw = item["dgw"]
             if dgw > 0:
-                if item["pool_gaps"]["gw"] > 300.0 and item["idle"]:
+                if is_exc_rec:
+                    active_gw_up += dgw
+                elif (not is_rpc_gap) and item["pool_gaps"]["gw"] > 300.0 and item["idle"]:
                     offline_gw_up += dgw
                 elif item["idle"]:
                     online_idle_gw_up += dgw
@@ -966,7 +1146,9 @@ def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None):
 
         dcw = item["dcw"]
         if dcw > 0:
-            if item["pool_gaps"]["cw"] > 300.0 and item["idle"]:
+            if is_exc_rec:
+                active_cw_up += dcw
+            elif (not is_rpc_gap) and item["pool_gaps"]["cw"] > 300.0 and item["idle"]:
                 offline_cw_up += dcw
             elif item["idle"]:
                 online_idle_cw_up += dcw
