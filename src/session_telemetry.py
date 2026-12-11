@@ -65,10 +65,18 @@ _MEM_CACHE_LOCK = threading.Lock()
 _MEM_CACHE_STATE = {"path": None, "mtime_ns": None, "size": None, "data": None}
 _DB_META_CACHE_LOCK = threading.Lock()
 _DB_META_CACHE = {"key": None, "summaries": None, "parents": None}
+_PROJ_CACHE_LOCK = threading.Lock()
+_PROJ_CACHE = {"key": None, "data": None}
+_ANN_CACHE_LOCK = threading.Lock()
+_ANN_CACHE = {"key": None, "data": None}
+_FOREST_CACHE_LOCK = threading.Lock()
+_FOREST_CACHE = {}
+FOREST_CACHE_TTL_SEC = 15.0
+_FOREST_CACHE_MAX_ENTRIES = 8
 
 
 def clear_caches():
-    """Clear in-memory session telemetry disk-cache mirror and DB metadata cache."""
+    """Clear in-memory session telemetry disk-cache mirror, metadata & forest caches."""
     with _MEM_CACHE_LOCK:
         _MEM_CACHE_STATE["path"] = None
         _MEM_CACHE_STATE["mtime_ns"] = None
@@ -78,6 +86,14 @@ def clear_caches():
         _DB_META_CACHE["key"] = None
         _DB_META_CACHE["summaries"] = None
         _DB_META_CACHE["parents"] = None
+    with _PROJ_CACHE_LOCK:
+        _PROJ_CACHE["key"] = None
+        _PROJ_CACHE["data"] = None
+    with _ANN_CACHE_LOCK:
+        _ANN_CACHE["key"] = None
+        _ANN_CACHE["data"] = None
+    with _FOREST_CACHE_LOCK:
+        _FOREST_CACHE.clear()
 
 
 def _empty_cache():
@@ -170,11 +186,43 @@ def _extract_tool_names(tool_calls):
     return out
 
 
+def _dir_ext_sig(dir_path, suffix):
+    """Fast directory signature using scandir stats (zero extra syscalls on Windows)."""
+    if not dir_path or not os.path.isdir(dir_path):
+        return None
+    try:
+        real = os.path.realpath(dir_path)
+        dst = os.stat(real)
+        cnt = 0
+        max_mt = 0
+        tot_sz = 0
+        with os.scandir(real) as it:
+            for ent in it:
+                if not ent.name.endswith(suffix):
+                    continue
+                cnt += 1
+                try:
+                    st = ent.stat()
+                    if st.st_mtime_ns > max_mt:
+                        max_mt = st.st_mtime_ns
+                    tot_sz += st.st_size
+                except OSError:
+                    continue
+        return (real, dst.st_mtime_ns, cnt, max_mt, tot_sz)
+    except OSError:
+        return None
+
+
 def _load_projects_map(projects_dir):
     """Read ~/.gemini/config/projects/*.json safely into `project_id -> info`."""
     proj_map = {}
     if not projects_dir or not os.path.isdir(projects_dir):
         return proj_map
+    sig = _dir_ext_sig(projects_dir, ".json")
+    if sig is not None:
+        with _PROJ_CACHE_LOCK:
+            if _PROJ_CACHE["key"] == sig and _PROJ_CACHE["data"] is not None:
+                return _PROJ_CACHE["data"]
     try:
         names = sorted(os.listdir(projects_dir))
     except OSError:
@@ -213,6 +261,10 @@ def _load_projects_map(projects_dir):
                 }
         except Exception:
             continue
+    if sig is not None:
+        with _PROJ_CACHE_LOCK:
+            _PROJ_CACHE["key"] = sig
+            _PROJ_CACHE["data"] = proj_map
     return proj_map
 
 
@@ -221,6 +273,11 @@ def _load_annotations_map(annotations_dir):
     ann_map = {}
     if not annotations_dir or not os.path.isdir(annotations_dir):
         return ann_map
+    sig = _dir_ext_sig(annotations_dir, ".pbtxt")
+    if sig is not None:
+        with _ANN_CACHE_LOCK:
+            if _ANN_CACHE["key"] == sig and _ANN_CACHE["data"] is not None:
+                return _ANN_CACHE["data"]
     try:
         names = os.listdir(annotations_dir)
     except OSError:
@@ -248,6 +305,10 @@ def _load_annotations_map(annotations_dir):
             }
         except Exception:
             continue
+    if sig is not None:
+        with _ANN_CACHE_LOCK:
+            _ANN_CACHE["key"] = sig
+            _ANN_CACHE["data"] = ann_map
     return ann_map
 
 
@@ -1042,6 +1103,7 @@ def _build_forest_and_metrics(
     ann_dir = _paths.ANNOTATIONS_DIR
     proj_dir = _paths.PROJECTS_DIR
 
+    use_forest_cache = (cal is None and ledger_rows is None)
     if cal is None:
         cal = _get_calibration_context(ledger_rows=ledger_rows)
     rows = ledger_rows if ledger_rows is not None else cal["rows"]
@@ -1059,6 +1121,43 @@ def _build_forest_and_metrics(
     models_list = cache_obj["models"]
     tools_list = cache_obj["tools"]
     entries = cache_obj["entries"]
+
+    forest_cache_key = None
+    if use_forest_cache and reparsed == 0:
+        with _MEM_CACHE_LOCK:
+            tr_sig = (_MEM_CACHE_STATE["path"], _MEM_CACHE_STATE["mtime_ns"], _MEM_CACHE_STATE["size"])
+        with _DB_META_CACHE_LOCK:
+            db_sig = _DB_META_CACHE["key"]
+        with _PROJ_CACHE_LOCK:
+            proj_sig = _PROJ_CACHE["key"]
+        with _ANN_CACHE_LOCK:
+            ann_sig = _ANN_CACHE["key"]
+        rates_sig = tuple(sorted((k, round(float(v), 6)) for k, v in (cal.get("weeklyRates") or {}).items()))
+        forest_cache_key = (
+            win_key,
+            days,
+            bool(group_orphans),
+            os.path.realpath(brain_dir) if brain_dir and os.path.isdir(brain_dir) else "",
+            len(all_cids),
+            len(rows),
+            cal.get("ratePreset"),
+            round(float(cal.get("gemRatio") or 4.0), 4),
+            round(float(cal.get("cgRatio") or 4.0), 4),
+            cal["quotaWkStart"].strftime("%Y-%m-%d %H:%M") if cal.get("quotaWkStart") else "",
+            rates_sig,
+            tr_sig,
+            db_sig,
+            proj_sig,
+            ann_sig,
+        )
+        now_mono = time.monotonic()
+        with _FOREST_CACHE_LOCK:
+            hit = _FOREST_CACHE.get(forest_cache_key)
+            if hit is not None and (now_mono - hit[0]) <= FOREST_CACHE_TTL_SEC:
+                cached_forest = dict(hit[1])
+                cached_forest["cal"] = cal
+                cached_forest["cacheStats"] = dict(hit[1]["cacheStats"], reparsed=0)
+                return cached_forest
 
     nodes = {}
     for cid in all_cids:
@@ -1361,7 +1460,7 @@ def _build_forest_and_metrics(
     for rid in top_root_ids:
         _compute_tree(rid)
 
-    return {
+    result_forest = {
         "cal": cal,
         "winKey": win_key,
         "winStartDt": win_start_dt,
@@ -1376,6 +1475,39 @@ def _build_forest_and_metrics(
             "cachePath": cache_path,
         },
     }
+    if use_forest_cache:
+        with _MEM_CACHE_LOCK:
+            tr_sig_post = (_MEM_CACHE_STATE["path"], _MEM_CACHE_STATE["mtime_ns"], _MEM_CACHE_STATE["size"])
+        with _DB_META_CACHE_LOCK:
+            db_sig_post = _DB_META_CACHE["key"]
+        with _PROJ_CACHE_LOCK:
+            proj_sig_post = _PROJ_CACHE["key"]
+        with _ANN_CACHE_LOCK:
+            ann_sig_post = _ANN_CACHE["key"]
+        rates_sig_post = tuple(sorted((k, round(float(v), 6)) for k, v in (cal.get("weeklyRates") or {}).items()))
+        store_key = (
+            win_key,
+            days,
+            bool(group_orphans),
+            os.path.realpath(brain_dir) if brain_dir and os.path.isdir(brain_dir) else "",
+            len(all_cids),
+            len(rows),
+            cal.get("ratePreset"),
+            round(float(cal.get("gemRatio") or 4.0), 4),
+            round(float(cal.get("cgRatio") or 4.0), 4),
+            cal["quotaWkStart"].strftime("%Y-%m-%d %H:%M") if cal.get("quotaWkStart") else "",
+            rates_sig_post,
+            tr_sig_post,
+            db_sig_post,
+            proj_sig_post,
+            ann_sig_post,
+        )
+        with _FOREST_CACHE_LOCK:
+            if len(_FOREST_CACHE) >= _FOREST_CACHE_MAX_ENTRIES:
+                oldest_k = min(_FOREST_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _FOREST_CACHE.pop(oldest_k, None)
+            _FOREST_CACHE[store_key] = (time.monotonic(), result_forest)
+    return result_forest
 
 
 def _serialize_tree_node(cid, nodes, sort_by="tree_quota"):
@@ -1682,6 +1814,7 @@ def build_sessions_overview(
             "ledgerLocalEstCw": ledger_local_cw,
             "ledgerTotTok": ledger_tok,
             "diffGw": round(sess_gem_wk - ledger_local_gw, 5) if ledger_local_gw is not None else None,
+            "diffCw": round(sess_cg_wk - ledger_local_cw, 5) if ledger_local_cw is not None else None,
             "diffTok": (sess_total_tok - ledger_tok) if ledger_tok is not None else None,
             "uncalibratedTok": sess_uncal_tok,
         },

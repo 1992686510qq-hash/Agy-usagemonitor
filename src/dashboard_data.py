@@ -8,6 +8,7 @@ Zero automatic disk report exports; zero external dependencies.
 
 import importlib
 import io
+import math
 import os
 import sys
 import threading
@@ -125,6 +126,44 @@ def _fmt_reset_short(iso_str):
     return dt.strftime("%m-%d %H:%M") if dt else "-"
 
 
+def _is_excursion_row(c):
+    return bool(c.get("excursion"))
+
+
+def _is_excursion_recovery_row(c, prev_c=None):
+    if c.get("excursion_recovery") or c.get("excursionRecovery"):
+        return True
+    if prev_c is not None and _is_excursion_row(prev_c) and not _is_excursion_row(c):
+        return True
+    return False
+
+
+def _is_rpc_gap_row(c):
+    if c.get("rpcGap") or c.get("rpc_gap"):
+        return True
+    orig = c.get("orig_row") if isinstance(c.get("orig_row"), dict) else {}
+    local_act = int(c.get("localActive") if c.get("localActive") is not None else (orig.get("localActive") or 0))
+    return bool(c.get("offline_gap")) and (not c.get("idle")) and local_act > 0
+
+
+def _count_excursion_segments(clean_rows):
+    segs = 0
+    ticks = 0
+    in_exc = False
+    for idx, c in enumerate(clean_rows or []):
+        prev_c = clean_rows[idx - 1] if idx > 0 else None
+        if _is_excursion_row(c):
+            ticks += 1
+            if not in_exc:
+                segs += 1
+                in_exc = True
+        else:
+            if not in_exc and _is_excursion_recovery_row(c, prev_c):
+                segs += 1
+            in_exc = False
+    return segs, ticks
+
+
 def _build_model_rows(
     rows,
     weekly_rates,
@@ -206,7 +245,7 @@ def _build_model_rows(
             g["est_gw"] += eq_turn * w_turn
 
     out = []
-    tot_est_all = 0.0
+    pool_est_totals = {}
     tot_tok_all = 0
     for m in sorted(by_model.keys()):
         g = by_model[m]
@@ -221,8 +260,9 @@ def _build_model_rows(
         n_clean = len(model_samples.get(m, []))
         shifted_info = (rate_schedules or {}).get(src_m) if (not str(src_m).startswith("preset:")) else None
         est_gw = round(g["est_gw"], 4) if (w_rate is not None and tot_tok > 0) else None
+        pool_name = "claude_gpt" if agy_usage.is_third_party_model(m) else "gemini"
         if est_gw is not None:
-            tot_est_all += est_gw
+            pool_est_totals[pool_name] = pool_est_totals.get(pool_name, 0.0) + est_gw
         if w_rate is None:
             rate_kind = "pending"
         elif str(src_m).startswith("preset:"):
@@ -234,7 +274,7 @@ def _build_model_rows(
         out.append(
             {
                 "model": m,
-                "pool": "claude_gpt" if agy_usage.is_third_party_model(m) else "gemini",
+                "pool": pool_name,
                 "turns": g["turns"],
                 "steps": g["steps"],
                 "inTok": g["in"],
@@ -256,7 +296,8 @@ def _build_model_rows(
         )
     for row in out:
         ev = row["estGw"]
-        row["sharePct"] = round(100.0 * ev / tot_est_all, 1) if (ev is not None and tot_est_all > 1e-6) else 0.0
+        pool_tot = pool_est_totals.get(row["pool"], 0.0)
+        row["sharePct"] = round(100.0 * ev / pool_tot, 1) if (ev is not None and pool_tot > 1e-6) else 0.0
         row["tokSharePct"] = round(100.0 * row["totalTok"] / tot_tok_all, 1) if tot_tok_all > 0 else 0.0
     out.sort(key=lambda x: (x["estGw"] is None, -(x["estGw"] or 0.0), -x["turns"]))
     return out
@@ -283,53 +324,97 @@ def _build_recent_rows(
             rate_preset=rate_preset,
             rate_schedules=rate_schedules,
         )
-        result.append(
-            {
-                "endIso": (item["endIso"] or "")[:19].replace("T", " "),
-                "workspace": item["workspace"],
-                "model": met["m_disp"],
-                "steps": met["steps"],
-                "tokens": met["tok_str"],
-                "est": met["est_str"].strip(),
-                "obs": met["obs_str"].strip(),
-                "status": met["st_label"],
-                "contaminated": bool(met.get("contaminated")),
-                "estEstimated": bool(met.get("est_estimated")),
-            }
-        )
+        rec_obj = {
+            "endIso": (item["endIso"] or "")[:19].replace("T", " "),
+            "workspace": item["workspace"],
+            "model": met["m_disp"],
+            "fullModel": str(item.get("model") or met["m_disp"]),
+            "steps": met["steps"],
+            "tokens": met["tok_str"],
+            "est": met["est_str"].strip(),
+            "obs": met["obs_str"].strip(),
+            "status": met["st_label"],
+            "contaminated": bool(met.get("contaminated")),
+            "estEstimated": bool(met.get("est_estimated")),
+        }
+        grp_rows = item.get("rows") or []
+        if len(grp_rows) == 1:
+            r0 = grp_rows[0][1]
+            by_m = agy_usage.split_turn_steps_by_model(r0)
+            if by_m and len(by_m) >= 2:
+                r_ts = agy_usage._turn_epoch(r0) if rate_schedules else None
+                est_g = 0.0
+                est_c = 0.0
+                has_g = False
+                has_c = False
+                models_full = []
+                for mk, tok_m in sorted(by_m.items()):
+                    models_full.append(f"{mk} ({int(tok_m.get('count') or 0)})")
+                    is_3p = agy_usage.is_third_party_model(mk)
+                    if is_3p:
+                        has_c = True
+                    else:
+                        has_g = True
+                    wr, _, _ = agy_usage.resolve_model_rate(
+                        mk, weekly_rates, rate_preset=rate_preset, at_ts=r_ts, rate_schedules=rate_schedules
+                    )
+                    if wr is not None:
+                        val = agy_usage.eq_input_1m(tok_m) * float(wr)
+                        if is_3p:
+                            est_c += val
+                        else:
+                            est_g += val
+                rec_obj["modelsFull"] = models_full
+                rec_obj["isMixedPool"] = bool(has_g and has_c)
+                if has_g and has_c:
+                    rec_obj["poolSplit"] = {
+                        "gemini": round(est_g, 4),
+                        "claude_gpt": round(est_c, 4),
+                    }
+        result.append(rec_obj)
     return result
 
 
 def _downsample_clean_series(clean_rows, max_points=320):
-    """Preserve all cleaned change points, resets, and offline gap endpoints up to max_points."""
+    """Preserve all cleaned change points, resets, excursion boundaries, and offline gap endpoints up to max_points."""
     n = len(clean_rows)
     if n == 0:
         return []
+    exc_flags = [_is_excursion_row(c) for c in clean_rows]
+    exc_rec_flags = [
+        _is_excursion_recovery_row(clean_rows[i], clean_rows[i - 1] if i > 0 else None)
+        for i in range(n)
+    ]
+    rpc_flags = [_is_rpc_gap_row(c) for c in clean_rows]
+
     if n <= max_points:
         indices = list(range(n))
     else:
-        step = max(1, n // max_points)
+        step = max(1, int(math.ceil(n / float(max_points))))
         idx_set = set(range(0, n, step))
         idx_set.add(n - 1)
         for i, c in enumerate(clean_rows):
             has_chg = any(c[k] > 1e-5 for k in ("dg5", "dgw", "dc5", "dcw"))
             has_rst = any(c["window_resets"].values()) or any(c["reset_flags"].values())
-            if has_chg or has_rst or c["offline_gap"]:
+            exc_edge = (i > 0 and exc_flags[i] != exc_flags[i - 1]) or exc_rec_flags[i]
+            if has_chg or has_rst or c["offline_gap"] or exc_edge or rpc_flags[i]:
                 idx_set.add(i)
                 if i > 0:
                     idx_set.add(i - 1)
         indices = sorted(idx_set)
         if len(indices) > max_points * 2:
-            stride = max(1, len(indices) // (max_points * 2))
+            stride = max(2, int(math.ceil(len(indices) / float(max_points * 2))))
             kept_set = set()
             for pos, orig_i in enumerate(indices):
                 c = clean_rows[orig_i]
-                if c["offline_gap"] or any(c["window_resets"].values()):
+                exc_edge = (orig_i > 0 and exc_flags[orig_i] != exc_flags[orig_i - 1]) or exc_rec_flags[orig_i]
+                if c["offline_gap"] or any(c["window_resets"].values()) or exc_edge or rpc_flags[orig_i]:
                     kept_set.add(orig_i)
                     if orig_i > 0:
                         kept_set.add(orig_i - 1)
                 elif pos % stride == 0:
                     kept_set.add(orig_i)
+            kept_set.add(0)
             kept_set.add(n - 1)
             indices = sorted(kept_set)
 
@@ -337,6 +422,10 @@ def _downsample_clean_series(clean_rows, max_points=320):
     for i in indices:
         c = clean_rows[i]
         gap_before = float(c.get("gap_sec") or 0.0)
+        is_exc = exc_flags[i]
+        is_exc_rec = exc_rec_flags[i]
+        is_rpc = rpc_flags[i]
+        is_true_offline = bool(c["offline_gap"]) and (not is_exc) and (not is_exc_rec) and (not is_rpc)
         pts.append(
             {
                 "ts": round(float(c["ts"]), 3),
@@ -353,7 +442,10 @@ def _downsample_clean_series(clean_rows, max_points=320):
                 "dcw": round(float(c["dcw"]), 4),
                 "idle": bool(c["idle"]),
                 "gapBeforeSec": round(gap_before, 1),
-                "offlineGap": bool(c["offline_gap"]),
+                "offlineGap": is_true_offline,
+                "excursion": is_exc,
+                "excursionRecovery": is_exc_rec,
+                "rpcGap": is_rpc,
                 "resetG5": bool(c["window_resets"]["g5"]),
                 "resetGw": bool(c["window_resets"]["gw"]),
                 "resetCw": bool(c["window_resets"]["cw"]),
@@ -403,6 +495,8 @@ def _build_attribution_buckets(
                 "cwLocal": 0.0,
                 "cwMonActiveIdle": 0.0,
                 "cwExtOffline": 0.0,
+                "lastGemEndTs": 0.0,
+                "lastCgEndTs": 0.0,
             }
             buckets.append(obj)
             bmap[key] = obj
@@ -423,25 +517,64 @@ def _build_attribution_buckets(
         )
         if est_v is None:
             continue
+        r_end_ts = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or end_dt.timestamp())
         if agy_usage.is_third_party_model(r.get("model")):
             b["cwLocal"] += est_v
+            if "lastCgEndTs" in b and r_end_ts > b["lastCgEndTs"]:
+                b["lastCgEndTs"] = r_end_ts
         else:
             b["gwLocal"] += est_v
+            if "lastGemEndTs" in b and r_end_ts > b["lastGemEndTs"]:
+                b["lastGemEndTs"] = r_end_ts
+        by_m_hint = agy_usage.split_turn_steps_by_model(r)
+        if by_m_hint and "lastCgEndTs" in b:
+            if any(agy_usage.is_third_party_model(mk) for mk in by_m_hint):
+                if r_end_ts > b["lastCgEndTs"]:
+                    b["lastCgEndTs"] = r_end_ts
+            if any(not agy_usage.is_third_party_model(mk) for mk in by_m_hint):
+                if r_end_ts > b["lastGemEndTs"]:
+                    b["lastGemEndTs"] = r_end_ts
 
     n_clean = len(clean_rows or [])
     for idx, c in enumerate(clean_rows or []):
+        prev_c = clean_rows[idx - 1] if idx > 0 else None
+        if _is_excursion_row(c) or _is_excursion_recovery_row(c, prev_c):
+            continue
         dt = parse_local_naive(c.get("iso"))
         if not dt:
             continue
         b = bmap.get(key_fn(dt))
         if not b:
             continue
+        is_rpc = _is_rpc_gap_row(c)
+        c_ts = float(c.get("ts") or dt.timestamp())
+        prev_hr_b = None
+        if window != "7d" and (not c["idle"]) and (dt.minute == 0 or (dt.minute == 1 and dt.second <= 30)):
+            prev_hr_key = (dt.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).strftime("%Y-%m-%d %H")
+            prev_hr_b = bmap.get(prev_hr_key)
+
         if c["dgw"] > 0:
             if "dgw_active" in c and "dgw_idle_on" in c and "dgw_offline" in c:
-                b["gwExtOffline"] += float(c["dgw_offline"] or 0.0)
-                active_plus_idle = float(c["dgw_active"] or 0.0) + float(c["dgw_idle_on"] or 0.0)
+                off_part = 0.0 if is_rpc else float(c["dgw_offline"] or 0.0)
+                active_plus_idle = (
+                    float(c["dgw"] or 0.0)
+                    if is_rpc
+                    else float(c["dgw_active"] or 0.0) + float(c["dgw_idle_on"] or 0.0)
+                )
+                b["gwExtOffline"] += off_part
+                if (
+                    prev_hr_b is not None
+                    and active_plus_idle > 0.0
+                    and prev_hr_b.get("lastGemEndTs", 0.0) > 0.0
+                    and 0.0 <= (c_ts - prev_hr_b["lastGemEndTs"]) <= 120.0
+                ):
+                    prev_ex = max(0.0, prev_hr_b["gwLocal"] - prev_hr_b["gwMonActiveIdle"])
+                    if prev_ex > 1e-4:
+                        carry = min(active_plus_idle, prev_ex * 1.15 + 0.05)
+                        prev_hr_b["gwMonActiveIdle"] += carry
+                        active_plus_idle -= carry
                 b["gwMonActiveIdle"] += active_plus_idle
-            elif c["pool_gaps"]["gw"] > 300.0 and c["idle"]:
+            elif c["pool_gaps"]["gw"] > 300.0 and c["idle"] and not is_rpc:
                 b["gwExtOffline"] += c["dgw"]
             else:
                 distributed = False
@@ -477,12 +610,34 @@ def _build_attribution_buckets(
                                 b["gwMonActiveIdle"] += rem
                             distributed = True
                 if not distributed:
-                    b["gwMonActiveIdle"] += c["dgw"]
+                    add_gw = float(c["dgw"])
+                    if (
+                        prev_hr_b is not None
+                        and prev_hr_b.get("lastGemEndTs", 0.0) > 0.0
+                        and 0.0 <= (c_ts - prev_hr_b["lastGemEndTs"]) <= 120.0
+                    ):
+                        prev_ex = max(0.0, prev_hr_b["gwLocal"] - prev_hr_b["gwMonActiveIdle"])
+                        if prev_ex > 1e-4:
+                            carry = min(add_gw, prev_ex * 1.15 + 0.05)
+                            prev_hr_b["gwMonActiveIdle"] += carry
+                            add_gw -= carry
+                    b["gwMonActiveIdle"] += add_gw
         if c["dcw"] > 0:
-            if c["pool_gaps"]["cw"] > 300.0 and c["idle"]:
+            if c["pool_gaps"]["cw"] > 300.0 and c["idle"] and not is_rpc:
                 b["cwExtOffline"] += c["dcw"]
             else:
-                b["cwMonActiveIdle"] += c["dcw"]
+                add_cw = float(c["dcw"])
+                if (
+                    prev_hr_b is not None
+                    and prev_hr_b.get("lastCgEndTs", 0.0) > 0.0
+                    and 0.0 <= (c_ts - prev_hr_b["lastCgEndTs"]) <= 120.0
+                ):
+                    prev_ex = max(0.0, prev_hr_b["cwLocal"] - prev_hr_b["cwMonActiveIdle"])
+                    if prev_ex > 1e-4:
+                        carry = min(add_cw, prev_ex * 1.15 + 0.05)
+                        prev_hr_b["cwMonActiveIdle"] += carry
+                        add_cw -= carry
+                b["cwMonActiveIdle"] += add_cw
 
     out = []
     for b in buckets:
@@ -620,9 +775,13 @@ def _build_external_bursts(
 
     events = []
     for idx, c in enumerate(clean_rows or []):
+        prev_c = clean_rows[idx - 1] if idx > 0 else None
+        if _is_excursion_row(c) or _is_excursion_recovery_row(c, prev_c):
+            continue
+        is_rpc = _is_rpc_gap_row(c)
         conc_gw, conc_g5 = conc_map.get(idx, (0.0, 0.0))
         has_token_corr = "dgw_idle_on" in c
-        is_off_gem = bool(c["pool_gaps"]["gw"] > 300.0 and c["idle"])
+        is_off_gem = bool(c["pool_gaps"]["gw"] > 300.0 and c["idle"] and not is_rpc)
         if has_token_corr:
             idle_gem_gw = float(c["dgw_offline"] if is_off_gem else c["dgw_idle_on"])
             idle_gem_g5 = (
@@ -664,12 +823,12 @@ def _build_external_bursts(
 
         is_gem_ext = is_idle_or_off_gem or is_conc_gem
         is_cg_ext = (c["dcw"] > 1e-4 or c["dc5"] > 0.01) and (
-            c["idle"] or c["pool_gaps"]["cw"] > 300.0 or not _has_local_cg(c["ts"])
+            c["idle"] or (c["pool_gaps"]["cw"] > 300.0 and not is_rpc) or not _has_local_cg(c["ts"])
         )
         if not (is_gem_ext or is_cg_ext):
             continue
         is_off = (is_idle_or_off_gem and is_off_gem) or (
-            is_cg_ext and c["pool_gaps"]["cw"] > 300.0
+            is_cg_ext and c["pool_gaps"]["cw"] > 300.0 and not is_rpc
         )
         events.append(
             (
@@ -771,6 +930,10 @@ def _build_external_bursts(
 
 
 def _fmt_human_change_tag(r, c_item, kind):
+    if kind == "excursion":
+        return "服务端异常恢复"
+    if kind == "rpc_gap" and c_item:
+        return f"接口暂断({agy_monitor._fmt_gap_duration(c_item['gap_sec'])})"
     if kind == "offline" and c_item:
         return f"休眠期间({agy_monitor._fmt_gap_duration(c_item['gap_sec'])})"
     if kind == "reset":
@@ -1102,31 +1265,45 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
     }
 
     clean_win = win_summary.get("clean_rows") or []
+    exc_count_win, exc_ticks_win = _count_excursion_segments(clean_win)
     chg_candidates = []
-    for c in clean_win:
+    for ci, c in enumerate(clean_win):
+        prev_c = clean_win[ci - 1] if ci > 0 else None
+        is_exc = _is_excursion_row(c)
+        is_exc_rec = _is_excursion_recovery_row(c, prev_c)
+        is_rpc = _is_rpc_gap_row(c)
         is_win_rst = any((c.get("window_resets") or {}).values())
         has_visible_delta = (
             c["dgw"] >= 0.0005
             or c["dcw"] >= 0.0005
             or c["dg5"] >= 0.005
         )
-        if is_win_rst or has_visible_delta:
-            chg_candidates.append((c["orig_row"], c, is_win_rst))
+        if is_win_rst or has_visible_delta or is_exc_rec:
+            if is_exc or is_exc_rec:
+                kind = "excursion"
+            elif is_rpc:
+                kind = "rpc_gap"
+            elif bool(c["offline_gap"]):
+                kind = "offline"
+            elif is_win_rst:
+                kind = "reset"
+            elif bool(c["idle"]):
+                kind = "idle"
+            else:
+                kind = "active"
+            chg_candidates.append((c["orig_row"], c, kind))
+
+    # Preserve last 50 overall PLUS guaranteed up to 30 ext (idle/offline) and 20 reset entries across window
+    n_chg = len(chg_candidates)
+    selected_idx = set(range(max(0, n_chg - 50), n_chg))
+    ext_idxs = [i for i, (_, _, k) in enumerate(chg_candidates) if k in ("idle", "offline")]
+    rst_idxs = [i for i, (_, _, k) in enumerate(chg_candidates) if k == "reset"]
+    selected_idx.update(ext_idxs[-30:])
+    selected_idx.update(rst_idxs[-20:])
 
     recent_changes = []
-    for r, c_item, is_win_rst in reversed(chg_candidates[-50:]):
-        is_off = bool(c_item["offline_gap"])
-        is_rst = bool(is_win_rst)
-        is_idle = bool(c_item["idle"])
-        if is_off:
-            kind = "offline"
-        elif is_rst:
-            kind = "reset"
-        elif is_idle:
-            kind = "idle"
-        else:
-            kind = "active"
-
+    for idx_c in sorted(selected_idx, reverse=True):
+        r, c_item, kind = chg_candidates[idx_c]
         recent_changes.append(
             {
                 "iso": (r.get("iso") or "")[:19].replace("T", " "),
@@ -1145,6 +1322,39 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 "tagHuman": _fmt_human_change_tag(r, c_item, kind),
                 "kind": kind,
             }
+        )
+
+    bursts_24h = _build_external_bursts(
+        clean_24h,
+        attr_rows,
+        weekly_rates,
+        max_bursts=24,
+        five_h_ratio=gem_ratio,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
+    )
+    bursts_7d = _build_external_bursts(
+        clean_7d,
+        attr_rows,
+        weekly_rates,
+        max_bursts=60,
+        five_h_ratio=gem_ratio,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
+    )
+    if window == "24h":
+        bursts_win = bursts_24h
+    elif window == "7d":
+        bursts_win = bursts_7d
+    else:
+        bursts_win = _build_external_bursts(
+            clean_win,
+            attr_rows,
+            weekly_rates,
+            max_bursts=24,
+            five_h_ratio=gem_ratio,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
         )
 
     ui_version = ""
@@ -1236,6 +1446,8 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             "okTicksWin": len(win_summary["ok_rows"]),
             "changeCountWin": len(win_summary["chg_rows"]),
             "rollbackCountWin": len(win_summary["rollbacks"]),
+            "excursionCountWin": exc_count_win,
+            "excursionTicksWin": exc_ticks_win,
             "attributionWin": {
                 "activeGw": round(win_summary["active_gw_up"], 4),
                 "idleGw": round(win_summary["idle_gw_up"], 4),
@@ -1267,33 +1479,9 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,
             ),
-            "externalBursts": _build_external_bursts(
-                clean_win,
-                attr_rows,
-                weekly_rates,
-                max_bursts=60 if window == "7d" else 24,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
-            "externalBursts24h": _build_external_bursts(
-                clean_24h,
-                attr_rows,
-                weekly_rates,
-                max_bursts=24,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
-            "externalBursts7d": _build_external_bursts(
-                clean_7d,
-                attr_rows,
-                weekly_rates,
-                max_bursts=60,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
+            "externalBursts": bursts_win,
+            "externalBursts24h": bursts_24h,
+            "externalBursts7d": bursts_7d,
             "recentChanges": recent_changes,
         },
         "models": model_rows,
@@ -1340,7 +1528,8 @@ def _render_in_memory_summary(lang="zh-CN"):
             f"Version: v{diag['version']} | Billing: {diag['billingMode']} | Preset: {diag.get('ratePreset', 'none')} | Gemini 5h:Weekly = {diag['geminiRatio']['ratio']:.2f}:1"
         )
         lines.append("")
-        lines.append(f"[Today] Turns/Steps: {today_p['turns']}/{today_p['steps']} | Tokens: {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | Local Est: -{today_p['localEst']:.4f}%")
+        cg_today_en = f" | C/G Est: -{today_p['localEstCg']:.4f}%" if float(today_p.get("localEstCg") or 0.0) > 1e-4 else ""
+        lines.append(f"[Today] Turns/Steps: {today_p['turns']}/{today_p['steps']} | Tokens: {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | Local Est: -{today_p['localEst']:.4f}%{cg_today_en}")
         lines.append(f"[This Week] Turns/Steps: {week_p['turns']}/{week_p['steps']} | Gemini Total: -{gem['poolTotal']:.3f}% (Local: -{gem['localEst']:.4f}%, External: -{gem['externalTotal']:.4f}%, Sleep: -{gem['monOffline']:.4f}%)")
         if float(gem.get("tokenCorrectedGw") or 0.0) > 0.01:
             lines.append(f"  * Adjusted {gem['tokenCorrectedGw']:.2f}% pre-reservation shift via local tokens")
@@ -1364,7 +1553,8 @@ def _render_in_memory_summary(lang="zh-CN"):
             f"版本: v{diag['version']} | 计费模式: {diag['billingMode']} | 单价预设: {diag.get('ratePreset', 'none')} | Gemini 5h:周 比例 = {diag['geminiRatio']['ratio']:.2f}:1"
         )
         lines.append("")
-        lines.append(f"[今日] 对话/步数: {today_p['turns']}/{today_p['steps']} | Token(In/Cache/Out): {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | 本机理论: -{today_p['localEst']:.4f}%")
+        cg_today_zh = f" | C/G理论: -{today_p['localEstCg']:.4f}%" if float(today_p.get("localEstCg") or 0.0) > 1e-4 else ""
+        lines.append(f"[今日] 对话/步数: {today_p['turns']}/{today_p['steps']} | Token(In/Cache/Out): {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | 本机理论: -{today_p['localEst']:.4f}%{cg_today_zh}")
         lines.append(f"[本周] 对话/步数: {week_p['turns']}/{week_p['steps']} | Gemini 全池: -{gem['poolTotal']:.3f}% (本机: -{gem['localEst']:.4f}%, 他人: -{gem['externalTotal']:.4f}%, 休眠: -{gem['monOffline']:.4f}%)")
         if float(gem.get("tokenCorrectedGw") or 0.0) > 0.01:
             lines.append(f"  * 已按本机 Token 修正预扣错位 {gem['tokenCorrectedGw']:.2f}%")
@@ -1445,25 +1635,34 @@ def perform_action(action, params=None):
             "content": _render_in_memory_summary(lang=lang),
         }
     if action == "backfill":
+        is_en = str(params.get("lang") or "").lower().startswith("en")
         buf = io.StringIO()
         with redirect_stdout(buf):
             agy_usage.run_backfill()
-        msg = buf.getvalue().strip() or "Backfill check finished"
-        return {"ok": True, "action": action, "message": msg}
+        raw_msg = buf.getvalue().strip()
+        msg = ("Token backfill check finished" if is_en else (raw_msg or "回填检查完成"))
+        return {"ok": True, "action": action, "message": msg, "detail": raw_msg}
     if action == "toggle_hook":
+        is_en = str(params.get("lang") or "").lower().startswith("en")
         cur = agy_usage.get_hook_enabled(HOOKS_JSON_PATH)
         target = params.get("enabled")
         new_val = (not cur) if target is None else bool(target)
         buf = io.StringIO()
         with redirect_stdout(buf):
             agy_usage.set_hook_enabled(new_val, HOOKS_JSON_PATH)
+        enabled_now = agy_usage.get_hook_enabled(HOOKS_JSON_PATH)
+        if is_en:
+            msg = "Hook tracking enabled (ON)" if enabled_now else "Hook tracking paused (OFF)"
+        else:
+            msg = buf.getvalue().strip() or ("自动记账已启用 (ON)" if enabled_now else "自动记账已暂停 (OFF)")
         return {
             "ok": True,
             "action": action,
-            "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
-            "message": buf.getvalue().strip() or ("Enabled (ON)" if new_val else "Paused (OFF)"),
+            "hookEnabled": enabled_now,
+            "message": msg,
         }
     if action == "set_preset":
+        is_en = str(params.get("lang") or "").lower().startswith("en")
         preset = str(params.get("preset") or "none").strip()
         if preset not in agy_usage.VALID_RATE_PRESETS:
             return {"ok": False, "error": f"invalid_preset:{preset}"}
@@ -1472,6 +1671,6 @@ def perform_action(action, params=None):
             "ok": True,
             "action": action,
             "ratePreset": chosen,
-            "message": f"Rate preset updated: {chosen}",
+            "message": (f"Rate preset updated: {chosen}" if is_en else f"已切换单价预设: {chosen}"),
         }
     return {"ok": False, "error": f"unknown_action:{action}"}
