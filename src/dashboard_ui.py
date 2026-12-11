@@ -45,6 +45,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --um-claude-4b: #f43f5e;
       --um-idle-band: color-mix(in srgb, var(--foreground, #111827) 7%, transparent);
       --um-sleep-band: color-mix(in srgb, var(--um-off) 11%, transparent);
+      --um-exc-band: color-mix(in srgb, var(--um-warn) 13%, transparent);
       --um-grid-line: color-mix(in srgb, var(--foreground, #111827) 16%, transparent);
       --um-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --um-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
@@ -119,7 +120,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 5px 8px;
       margin-bottom: 8px;
     }
 
@@ -245,6 +247,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .pill.ok { color: var(--um-ok); border-color: rgba(4, 120, 87, 0.38); background: rgba(16, 185, 129, 0.14); }
     .pill.warn { color: var(--um-warn); border-color: rgba(180, 83, 9, 0.42); background: rgba(245, 158, 11, 0.15); }
     .pill.danger { color: var(--um-danger); border-color: rgba(185, 28, 28, 0.44); background: rgba(239, 68, 68, 0.15); }
+    .pill.critical { color: var(--um-danger); border-color: var(--um-danger); background: rgba(239, 68, 68, 0.24); }
+    .pill.pool-badge { padding: 0 5px; font-size: 9.5px; flex-shrink: 0; }
     .pill.local { color: var(--um-local); border-color: rgba(29, 78, 216, 0.38); background: rgba(59, 130, 246, 0.14); }
     .pill.ext { color: var(--um-ext); border-color: rgba(194, 65, 12, 0.42); background: rgba(249, 115, 22, 0.15); }
     .pill.off { color: var(--um-off); border-color: rgba(109, 40, 217, 0.42); background: rgba(139, 92, 246, 0.15); }
@@ -283,7 +287,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
     }
-    @media (max-width: 340px) {
+    @media (max-width: 380px) {
       .grid-2 { grid-template-columns: 1fr; }
     }
 
@@ -336,13 +340,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border: 1px solid var(--um-border);
     }
     .dual-seg { height: 100%; transition: width 0.3s ease; }
+    .dual-seg.visible-sliver { min-width: 2px; }
     .pool-foot {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
       font-size: 10.5px;
       color: var(--um-muted);
-      gap: 6px;
+      gap: 2px 6px;
     }
 
     .rec-block { margin-bottom: 12px; }
@@ -888,6 +894,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       flex-direction: column;
       gap: 5px;
     }
+    .sess-children .sess-children .sess-children {
+      padding-left: 4px;
+    }
     .sess-child-card {
       padding: 6px 8px;
       border-radius: 7px;
@@ -940,11 +949,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="seg-tabs">
-      <button class="tab active" data-tab="overview" id="tabOverview">总览</button>
-      <button class="tab" data-tab="monitor" id="tabMonitor">趋势与分账</button>
-      <button class="tab" data-tab="ledger" id="tabLedger">我的用量</button>
-      <button class="tab" data-tab="sessions" id="tabSessions">会话透视</button>
-      <button class="tab" data-tab="settings" id="tabSettings">设置与诊断</button>
+      <button class="tab active" data-tab="overview" id="tabOverview" title="总览">总览</button>
+      <button class="tab" data-tab="monitor" id="tabMonitor" title="趋势与分账">趋势与分账</button>
+      <button class="tab" data-tab="ledger" id="tabLedger" title="我的用量">我的用量</button>
+      <button class="tab" data-tab="sessions" id="tabSessions" title="会话透视">会话透视</button>
+      <button class="tab" data-tab="settings" id="tabSettings" title="设置与诊断">设置与诊断</button>
     </div>
   </div>
 
@@ -973,7 +982,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div id="burstsFeed" class="burst-list"></div>
 
     <div class="sec-head">
-      <span class="sec-title" id="secBillTitle">我的简明账单 (Gemini 周额度)</span>
+      <span class="sec-title" id="secBillTitle">我的简明账单</span>
+      <span id="billMetaSub" class="sec-sub"></span>
     </div>
     <div class="table-wrap">
       <table>
@@ -1155,7 +1165,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="sec-head">
       <span class="sec-title" id="secControlsTitle">控制与操作</span>
       <select id="langSelect">
-        <option value="auto">Auto (System)</option>
+        <option value="auto" id="optLangAuto">Auto (System)</option>
         <option value="zh-CN">简体中文</option>
         <option value="en">English</option>
       </select>
@@ -1174,8 +1184,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <select id="presetSelect" style="width:100%;margin-bottom:6px;">
         <option value="none" id="optPresetNone">关闭 — 仅按本机实测自动校准</option>
-        <option value="ultra_5x" id="optPresetUltra5x">Google AI Ultra 5x (carbon 1.0% · neon 0.5% · hydrogen 0.25%)</option>
-        <option value="ultra_20x" id="optPresetUltra20x">Google AI Ultra 20x (carbon 0.25% · neon 0.125% · hydrogen 0.0625%)</option>
+        <option value="ultra_5x" id="optPresetUltra5x">Google AI Ultra 5x (carbon 2.0% · neon 0.5% · hydrogen 0.25%)</option>
+        <option value="ultra_20x" id="optPresetUltra20x">Google AI Ultra 20x (carbon 0.5% · neon 0.125% · hydrogen 0.0625%)</option>
       </select>
       <div id="presetNote" style="font-size:11px;color:var(--um-muted);line-height:1.45;">
         仅适用于 Ultra 5x / 20x 用户冷启动；Pro 与免费用户请保持关闭。有本地实测样本时自动覆盖；gemini-4-argon 暂不预置，会在首轮实测后自动校准。
@@ -1192,6 +1202,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 
   <script>
+    function safeGetStorage(key, fallback) {
+      try {
+        const val = localStorage.getItem(key);
+        return val === null ? fallback : val;
+      } catch (_e) {
+        return fallback;
+      }
+    }
+    function safeSetStorage(key, val) {
+      try {
+        localStorage.setItem(key, val);
+      } catch (_e) {
+        // ignore sandboxed/restricted storage errors
+      }
+    }
+
     const params = new URLSearchParams(window.location.search);
     const uiToken = params.get('token') || '';
     let activeTab = 'overview';
@@ -1200,11 +1226,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     let linePoolMode = 'gemini';
     let barPoolMode = 'gw';
     let chgFilter = 'all';
-    let modelSortMode = localStorage.getItem('um_model_sort') === 'token' ? 'token' : 'quota';
+    let modelSortMode = safeGetStorage('um_model_sort', 'quota') === 'token' ? 'token' : 'quota';
     let showRawNoise = false;
     let latestData = null;
     let bootUiVersion = '';
-    let langPref = localStorage.getItem('um_lang') || 'auto';
+    let langPref = safeGetStorage('um_lang', 'auto') || 'auto';
+    let dashReqSeq = 0;
     let sessWindow = 'week';
     let sessProject = '';
     let sessQuery = '';
@@ -1220,10 +1247,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const I18N = {
       'zh-CN': {
         tabOverview: '总览',
-        tabMonitor: '趋势与分账',
+        tabMonitor: '趋势分账',
+        tabMonitorFull: '趋势与分账',
         tabLedger: '我的用量',
         tabSessions: '会话透视',
-        tabSettings: '设置与诊断',
+        tabSettings: '设置诊断',
+        tabSettingsFull: '设置与诊断',
+        langToggleTip: '切换语言',
+        sessSortTip: '排序方式',
+        optLangAuto: '自动 (跟随系统)',
         liveOnline: '实时已连',
         liveOffline: '离线',
         liveOfflineTip: '本地接口离线',
@@ -1233,7 +1265,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         secRem: '当前剩余额度',
         secWho: '这周谁用了多少？',
         secExt: '最近别人啥时候在用',
-        secBill: '我的简明账单 (Gemini 周额度)',
+        secBill: '我的简明账单',
+        billMetaSub: '轮/Token 含全模型 · % 按池对齐',
         winToday: '今天',
         win24h: '近24小时',
         win7d: '近7天',
@@ -1243,17 +1276,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         thMine: '我用的',
         thOther: '别人用的',
         thPoolTot: '账号共用',
-        rowToday: '今天',
-        rowWeek: '这周',
+        rowToday: '今天 (Gem)',
+        rowWeek: '这周 (Gem)',
+        rowTodayCg: '今天 (C/G)',
+        rowWeekCg: '这周 (C/G)',
         healthy: '充裕',
         tight: '偏紧',
         low: '告急',
+        critical: '即将耗尽',
+        weeklyCapped: '受周池限制',
         exhausted: '已用完',
         disabled: '已停用',
+        poolIdle: '空闲',
         usedWord: '已用',
         resetWord: '重置',
         remWord: '剩',
         totUsedWord: '共耗',
+        cycleShort: s => `自 ${s}`,
+        recCapNote: p => `本机估算 ${p} 略高于实测（单价波动）`,
         rolling5h: '5小时滚动额度',
         weeklyPool: '周额度池',
         poolSplitHint: (l, e) => `我 ${l} · 别人 ${e}`,
@@ -1290,6 +1330,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         compareRawTip: '叠加官方未过滤跳变的原始曲线',
         lineTitle: '额度剩余走势',
         filteredNoise: n => `已自动过滤 ${n} 次系统误报跳变`,
+        filteredWithExc: (n, e) => `已过滤 ${n} 次误报 · 隔离 ${e} 段异常`,
         noLineData: '这段时间记录太少，暂时画不出曲线',
         noBarData: '这段时间暂无数据',
         barDayGem: '每天谁用了多少 (Gemini)',
@@ -1297,9 +1338,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         barHourGem: '每小时谁用了多少 (Gemini)',
         barHourCg: '每小时谁用了多少 (Claude/GPT)',
         chartSleep: '休眠',
+        chartExcursion: '异常已隔离',
+        chartRpcGap: '接口暂断',
         stSleepWake: '休眠刚醒',
+        stExcursion: '服务端异常(已隔离)',
+        stRpcGap: '接口暂断',
         stIdle: '我没用电脑',
         stActive: '你正在用',
+        ttGemWk: 'Gem 这周',
+        ttGem5h: 'Gem 5h',
+        ttCgWk: 'C/G 这周',
+        poolBadgeGem: 'Gemini',
+        poolBadgeCg: 'C/G',
+        obsTokOnly: '仅Token',
+        obsSleep: '跨休眠',
+        obsRollback: '水位回退',
+        mixedPoolTip: (models, g, c) => `混池明细: ${models} | Gem ${g} · C/G ${c}`,
         barTotal: v => `共 ${v}`,
         secChanges: '每次扣额记录',
         filterExt: '仅他人消耗',
@@ -1370,6 +1424,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         updatedAt: t => `更新于 ${t}`,
         refreshFail: m => `刷新失败: ${m}`,
         tagReset: '额度重置',
+        tagExcursion: '服务端异常恢复',
+        tagRpcGap: d => `接口暂断(${d})`,
         tagSleep: d => `休眠期间(${d})`,
         tagExtIdle: d => `别人用了(闲置${d})`,
         tagExt: '别人用了',
@@ -1394,12 +1450,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         sessCardCount: '活跃会话 / 子代理',
         sessCardCountSub: (n, r, c) => `共 ${n} 个活跃节点 · 本地已校准 ${c} 个模型`,
         sessCardSpend: '透视周耗额 (含5h参考)',
+        sessCardSplit: (g, c) => `Gem ${g} · C/G ${c}`,
         sessCardUncal: t => `另有待校准 Token ${t} (未计%)`,
         sessCardAllCal: '当前活跃步骤均已纳入估算',
         sessCardSubShare: '子代理总占比',
         sessCardSubSub: (wk, tk) => `子代理周耗 ${wk} · Token ${tk}`,
         sessCardRec: '与主账本 localEst 对账',
         sessCardRecDiff: (l, d) => `主账本 ${l} · 差值 ${d}`,
+        sessCardRecGem: (l, d) => `Gem 账本 ${l} (差 ${d})`,
+        sessCardRecCg: (l, d) => `C/G 账本 ${l} (差 ${d})`,
         sessCardRecNoLedger: '全部历史窗口不做主账本局部截断对账',
         sessRecNote: '差异通常来自尚未进账的进行中轮次或补录前后台子代理',
         sessNoData: '当前筛选下没有匹配的会话记录',
@@ -1439,10 +1498,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       },
       'en': {
         tabOverview: 'Overview',
-        tabMonitor: 'Trends & Split',
-        tabLedger: 'My Usage',
+        tabMonitor: 'Trends',
+        tabMonitorFull: 'Trends & Split',
+        tabLedger: 'Usage',
         tabSessions: 'Sessions',
-        tabSettings: 'Settings & Diag',
+        tabSettings: 'Settings',
+        tabSettingsFull: 'Settings & Diagnostics',
+        langToggleTip: 'Switch language',
+        sessSortTip: 'Sort order',
+        optLangAuto: 'Auto (System)',
         liveOnline: 'Live',
         liveOffline: 'Offline',
         liveOfflineTip: 'Local LS bridge offline',
@@ -1452,7 +1516,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         secRem: 'Remaining Quota',
         secWho: 'Weekly Attribution',
         secExt: 'Recent External Usage',
-        secBill: 'My Ledger Summary (Gemini Weekly)',
+        secBill: 'My Ledger Summary',
+        billMetaSub: 'Turns/Tokens: all models · %: per pool',
         winToday: 'Today',
         win24h: '24h',
         win7d: '7d',
@@ -1462,17 +1527,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         thMine: 'Mine',
         thOther: 'External',
         thPoolTot: 'Pool Total',
-        rowToday: 'Today',
-        rowWeek: 'This Week',
+        rowToday: 'Today (Gem)',
+        rowWeek: 'Week (Gem)',
+        rowTodayCg: 'Today (C/G)',
+        rowWeekCg: 'Week (C/G)',
         healthy: 'Healthy',
         tight: 'Tight',
         low: 'Low',
+        critical: 'Critical',
+        weeklyCapped: 'Weekly capped',
         exhausted: 'Exhausted',
         disabled: 'Disabled',
+        poolIdle: 'Idle',
         usedWord: 'Used',
         resetWord: 'resets',
         remWord: 'Left',
         totUsedWord: 'Total',
+        cycleShort: s => `since ${s}`,
+        recCapNote: p => `Local est ${p} slightly above measured (rate variance)`,
         rolling5h: '5h rolling quota',
         weeklyPool: 'Weekly quota pool',
         poolSplitHint: (l, e) => `Mine ${l} · Ext ${e}`,
@@ -1509,6 +1581,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         compareRawTip: 'Overlay unfiltered raw quota series with server noise spikes',
         lineTitle: 'Remaining Quota Trend',
         filteredNoise: n => `Filtered ${n} server rollback/spike noise ticks`,
+        filteredWithExc: (n, e) => `Filtered ${n} spikes · Isolated ${e} outage${e === 1 ? '' : 's'}`,
         noLineData: 'Not enough monitor samples to plot trend yet',
         noBarData: 'No bucket data in this range',
         barDayGem: 'Daily Split (Gemini)',
@@ -1516,9 +1589,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         barHourGem: 'Hourly Split (Gemini)',
         barHourCg: 'Hourly Split (Claude/GPT)',
         chartSleep: 'Sleep',
+        chartExcursion: 'Outage isolated',
+        chartRpcGap: 'API gap',
         stSleepWake: 'Wake after sleep',
+        stExcursion: 'Outage (isolated)',
+        stRpcGap: 'API gap',
         stIdle: 'Idle',
         stActive: 'Active',
+        ttGemWk: 'Gem Wk',
+        ttGem5h: 'Gem 5h',
+        ttCgWk: 'C/G Wk',
+        poolBadgeGem: 'Gemini',
+        poolBadgeCg: 'C/G',
+        obsTokOnly: 'Token only',
+        obsSleep: 'Sleep gap',
+        obsRollback: 'Rollback',
+        mixedPoolTip: (models, g, c) => `Mixed pools: ${models} | Gem ${g} · C/G ${c}`,
         barTotal: v => `Total ${v}`,
         secChanges: 'Deduction Log',
         filterExt: 'External only',
@@ -1589,6 +1675,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         updatedAt: t => `Updated ${t}`,
         refreshFail: m => `Refresh failed: ${m}`,
         tagReset: 'Quota Reset',
+        tagExcursion: 'Outage recovery',
+        tagRpcGap: d => `API gap (${d})`,
         tagSleep: d => `Sleep (${d})`,
         tagExtIdle: d => `External (idle ${d})`,
         tagExt: 'External',
@@ -1613,12 +1701,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         sessCardCount: 'Active Roots / Subagents',
         sessCardCountSub: (n, r, c) => `${n} active nodes · ${c} calibrated models`,
         sessCardSpend: 'Telemetry Weekly Spend (5h ref)',
+        sessCardSplit: (g, c) => `Gem ${g} · C/G ${c}`,
         sessCardUncal: t => `+${t} uncalibrated tokens (excluded from %)`,
         sessCardAllCal: 'All active steps are calibrated/estimated',
         sessCardSubShare: 'Subagent Share',
         sessCardSubSub: (wk, tk) => `Subagents ${wk} · Tokens ${tk}`,
         sessCardRec: 'Reconcile vs Main Ledger',
         sessCardRecDiff: (l, d) => `Ledger ${l} · Diff ${d}`,
+        sessCardRecGem: (l, d) => `Gem ledger ${l} (diff ${d})`,
+        sessCardRecCg: (l, d) => `C/G ledger ${l} (diff ${d})`,
         sessCardRecNoLedger: 'Full-history view skips windowed ledger diff',
         sessRecNote: 'Diff typically reflects in-flight turns or pre-hook background runs',
         sessNoData: 'No matching sessions in this filter',
@@ -1670,18 +1761,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const t = T();
       document.documentElement.lang = effLang();
       document.getElementById('tabOverview').textContent = t.tabOverview;
+      document.getElementById('tabOverview').title = t.tabOverview;
       document.getElementById('tabMonitor').textContent = t.tabMonitor;
+      document.getElementById('tabMonitor').title = t.tabMonitorFull;
       document.getElementById('tabLedger').textContent = t.tabLedger;
+      document.getElementById('tabLedger').title = t.tabLedger;
       document.getElementById('tabSessions').textContent = t.tabSessions;
+      document.getElementById('tabSessions').title = t.tabSessions;
       document.getElementById('tabSettings').textContent = t.tabSettings;
+      document.getElementById('tabSettings').title = t.tabSettingsFull;
       document.getElementById('refreshBtn').title = t.refreshTip;
       document.getElementById('langToggleBtn').textContent = effLang() === 'zh-CN' ? 'EN' : '中文';
+      document.getElementById('langToggleBtn').title = t.langToggleTip;
       document.getElementById('langSelect').value = langPref;
+      document.getElementById('optLangAuto').textContent = t.optLangAuto;
 
       document.getElementById('secRemTitle').textContent = t.secRem;
       document.getElementById('secWhoTitle').textContent = t.secWho;
       document.getElementById('secExtTitle').textContent = t.secExt;
       document.getElementById('secBillTitle').textContent = t.secBill;
+      document.getElementById('billMetaSub').textContent = t.billMetaSub;
       document.getElementById('btnObw24h').textContent = t.win24h;
       document.getElementById('btnObw7d').textContent = t.win7d;
       document.getElementById('thPeriod').textContent = t.thPeriod;
@@ -1748,6 +1847,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('btnSwinWeek').textContent = t.sessWinWeek;
       document.getElementById('btnSwin7d').textContent = t.sessWin7d;
       document.getElementById('btnSwinAll').textContent = t.sessWinAll;
+      document.getElementById('sessSortSelect').title = t.sessSortTip;
       document.getElementById('optSortTree').textContent = t.optSortTree;
       document.getElementById('optSortSub').textContent = t.optSortSub;
       document.getElementById('optSortTok').textContent = t.optSortTok;
@@ -1892,6 +1992,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function localizeChangeTag(r) {
       const t = T();
+      if (r.kind === 'excursion') return t.tagExcursion;
+      if (r.kind === 'rpc_gap') return t.tagRpcGap(fmtGapSec(r.gapSec));
       if (r.kind === 'offline') return t.tagSleep(fmtGapSec(r.gapSec));
       if (r.kind === 'reset') return t.tagReset;
       if (r.kind === 'idle') {
@@ -1907,6 +2009,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return t.tagJustNow(Math.round(Number(r.idleSec)));
       }
       return t.tagActive;
+    }
+
+    function localizeObsStr(str) {
+      const t = T();
+      const s = String(str ?? '').trim();
+      if (s === '仅Token') return t.obsTokOnly;
+      if (s === '跨休眠') return t.obsSleep;
+      if (s === '水位回退') return t.obsRollback;
+      return fmtSpendStr(s);
+    }
+
+    function detectPoolPresence(d) {
+      const pools = (d && d.live && d.live.pools) || {};
+      const series = (d && d.monitor && d.monitor.series) || [];
+      const recWk = (d && d.reconciliation && d.reconciliation.week) || {};
+      const cgRec = recWk.claude_gpt || {};
+      const hasG5 = Boolean(pools.gemini_5h) || series.some(p => Number(p.g5 || 0) > 1e-4 || Number(p.dg5 || 0) > 1e-4 || p.resetG5);
+      const hasCg = Boolean(pools.claude_gpt_weekly || pools.claude_gpt_5h)
+        || Number(cgRec.poolTotal || 0) > 1e-4
+        || Number(cgRec.localEst || 0) > 1e-4
+        || series.some(p => Number(p.cw || 0) > 1e-4 || Number(p.dcw || 0) > 1e-4 || p.resetCw);
+      return { hasG5, hasCg };
     }
 
     function localizeTurnStatus(st) {
@@ -1930,7 +2054,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (uiToken) headers['x-sidecar-token'] = uiToken;
       const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      const json = await res.json();
+      if (!json || typeof json !== 'object') throw new Error('invalid_json');
+      if (path !== '/api/action' && json.ok === false) throw new Error(json.error || 'request_failed');
+      return json;
     }
 
     function renderBurstsFeed(d) {
@@ -2015,6 +2142,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const recWk = (d.reconciliation || {}).week || {};
       const gemRec = recWk.gemini || {};
       const cgRec = recWk.claude_gpt || {};
+      const poolPresence = detectPoolPresence(d);
 
       const grid = document.getElementById('poolsGrid');
       if (live.billingMode === 'paygo' && !poolOrder.length) {
@@ -2028,6 +2156,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const rem = (p.remaining !== undefined && p.remaining !== null)
             ? Math.max(0, Math.min(100, Number(p.remaining)))
             : Math.max(0, 100 - used);
+          const sibWeeklyKey = k === 'gemini_5h'
+            ? 'gemini_weekly'
+            : (k === 'claude_gpt_5h' ? 'claude_gpt_weekly' : (k === 'gemini_argon_5h' ? 'gemini_argon_weekly' : null));
+          const sibWeeklyRem = (sibWeeklyKey && pools[sibWeeklyKey])
+            ? Math.max(0, Math.min(100, Number(pools[sibWeeklyKey].remaining ?? (100 - Number(pools[sibWeeklyKey].used || 0)))))
+            : null;
+          const isWeeklyCapped = sibWeeklyRem !== null && sibWeeklyRem < 1.0 && rem > sibWeeklyRem;
+
           let badge = `<span class="pill ok">${esc(t.healthy)}</span>`;
           let remColor = 'var(--um-fg)';
           let barColor = 'var(--um-ok)';
@@ -2039,6 +2175,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             badge = `<span class="pill danger">${esc(t.exhausted)}</span>`;
             remColor = 'var(--um-danger)';
             barColor = 'var(--um-danger)';
+          } else if (rem < 1.0) {
+            badge = `<span class="pill danger critical">${esc(t.critical)}</span>`;
+            remColor = 'var(--um-danger)';
+            barColor = 'var(--um-danger)';
+          } else if (isWeeklyCapped) {
+            badge = `<span class="pill warn">${esc(t.weeklyCapped)}</span>`;
+            remColor = 'var(--um-warn)';
+            barColor = 'var(--um-warn)';
           } else if (rem < 15) {
             badge = `<span class="pill danger">${esc(t.low)}</span>`;
             remColor = 'var(--um-danger)';
@@ -2049,7 +2193,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             barColor = 'var(--um-warn)';
           }
 
-          const barHtml = `<div class="dual-seg" style="width:${rem.toFixed(2)}%;background:${barColor}"></div>`;
+          const sliverCls = (rem > 0 && rem < 1.5) ? ' visible-sliver' : '';
+          const barHtml = `<div class="dual-seg${sliverCls}" style="width:${rem.toFixed(2)}%;background:${barColor}"></div>`;
           let splitHint = `<span>${esc(p.cadence === '5h' ? t.rolling5h : t.weeklyPool)}</span>`;
           const wkRec = k === 'gemini_weekly' ? gemRec : (k === 'claude_gpt_weekly' ? cgRec : null);
           if (wkRec) {
@@ -2062,6 +2207,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const ext = Math.max(0, baseTot - loc);
             splitHint = `<span>${esc(t.poolSplitHint(fmtSpend(loc, 1), fmtSpend(ext, 1)))}</span>`;
           }
+          const resetTxt = (p.resetShort && p.resetShort !== '-')
+            ? `${p.resetShort} ${t.resetWord}`
+            : t.poolIdle;
 
           cards.push(`
             <div class="card pool-card">
@@ -2071,12 +2219,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
               <div class="pool-hero">
                 <span class="pool-pct" style="color:${remColor}">${rem.toFixed(3)}%</span>
-                <span class="pool-rem">${esc(t.usedWord)} ${fmtSpend(used, 3)}</span>
+                <span class="pool-rem">${esc(t.usedWord)} ${used.toFixed(3)}%</span>
               </div>
               <div class="dual-bar">${barHtml}</div>
               <div class="pool-foot">
                 ${splitHint}
-                <span>${esc(p.resetShort)} ${esc(t.resetWord)}</span>
+                <span>${esc(resetTxt)}</span>
               </div>
             </div>
           `);
@@ -2087,7 +2235,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('weekSinceTag').textContent =
         recWk.geminiSince ? t.weekSince(recWk.geminiSince.slice(5, 16)) : '';
 
-      const renderRecBlock = (title, rec, liveUsedFallback, hasFb, isPartial) => {
+      const renderRecBlock = (title, rec, liveUsedFallback, hasFb, isPartial, cycleSince) => {
         const pendingPreres = Number(rec.pendingPreReservation || 0);
         const useMonSpan = (pendingPreres > 0.05) || Boolean(isPartial);
         const tot = useMonSpan
@@ -2108,11 +2256,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const wExtOff = Math.min(100 - wLoc - wExtOn, (extOff / denom) * 100);
         const locPct = tot > 1e-5 ? Math.min(100, (loc / tot) * 100) : 0;
         const extPct = tot > 1e-5 ? Math.max(0, 100 - locPct) : 0;
+        const sinceBadge = cycleSince
+          ? ` <span style="color:var(--um-muted);font-weight:400;font-size:10.5px;">${esc(t.cycleShort(cycleSince.slice(5, 16)))}</span>`
+          : '';
+        const locTitle = (tot > 1e-4 && loc > tot + 0.5) ? ` title="${esc(t.recCapNote(fmtSpend(loc, 2)))}"` : '';
 
         return `
           <div class="rec-block">
             <div class="rec-head">
-              <span class="rec-title">${esc(title)} · ${esc(t.remWord)} ${rem.toFixed(1)}% <span style="color:var(--um-muted);font-weight:500">(${esc(t.totUsedWord)} ${fmtSpend(tot, 1)})</span></span>
+              <span class="rec-title">${esc(title)}${sinceBadge} · ${esc(t.remWord)} ${rem.toFixed(1)}% <span style="color:var(--um-muted);font-weight:500">(${esc(t.totUsedWord)} ${fmtSpend(tot, 1)})</span></span>
               <div class="rec-split">
                 <span class="pill local">${esc(t.myShare(locPct.toFixed(0)))}</span>
                 <span class="pill ext">${esc(t.extShare(extPct.toFixed(0)))}</span>
@@ -2124,7 +2276,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <div class="dual-seg" style="width:${wExtOff.toFixed(2)}%;background:var(--um-off)"></div>
             </div>
             <div class="rec-chips">
-              <span class="chip-item"><i class="swatch" style="background:var(--um-local)"></i>${esc(t.chipMine)} ${fmtSpend(loc, 2, hasFb ? '*' : '')}</span>
+              <span class="chip-item"${locTitle}><i class="swatch" style="background:var(--um-local)"></i>${esc(t.chipMine)} ${fmtSpend(loc, 2, hasFb ? '*' : '')}</span>
               <span class="chip-item"><i class="swatch" style="background:var(--um-ext)"></i>${esc(t.chipExtOn)} ${fmtSpend(extOn, 2)}</span>
               <span class="chip-item"><i class="swatch" style="background:var(--um-off)"></i>${esc(t.chipExtOff)} ${fmtSpend(extOff, 2)}</span>
             </div>
@@ -2154,29 +2306,49 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cgPartial = Boolean(
         recWk.claudeGptCoveragePartial !== undefined ? recWk.claudeGptCoveragePartial : recWk.coveragePartial
       );
+      const cgSinceHint = (recWk.claudeGptSince && recWk.claudeGptSince !== recWk.geminiSince)
+        ? recWk.claudeGptSince : '';
+      const cgBlockHtml = poolPresence.hasCg
+        ? renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false, cgPartial, cgSinceHint)
+        : '';
       document.getElementById('reconcileCard').innerHTML =
-        renderRecBlock(t.gemWeekTitle, gemRec, (pools.gemini_weekly || {}).used, recWk.hasFallbackEst, recWk.coveragePartial) +
-        renderRecBlock(t.cgWeekTitle, cgRec, (pools.claude_gpt_weekly || {}).used, false, cgPartial) +
+        renderRecBlock(t.gemWeekTitle, gemRec, (pools.gemini_weekly || {}).used, recWk.hasFallbackEst, recWk.coveragePartial, '') +
+        cgBlockHtml +
         `<div class="rec-note">${esc(recNotes.join(' · '))}</div>`;
 
       renderBurstsFeed(d);
 
-      const recToday = ((d.reconciliation || {}).today || {}).gemini || {};
+      const recTodayObj = (d.reconciliation || {}).today || {};
+      const recTodayGem = recTodayObj.gemini || {};
+      const recTodayCg = recTodayObj.claude_gpt || {};
+      const pToday = (d.periods && d.periods.today) || { turns: 0, steps: 0, inTok: 0, crTok: 0, outTok: 0, localEst: 0, localEstCg: 0, span: 0 };
+      const pWeek = (d.periods && d.periods.week) || { turns: 0, steps: 0, inTok: 0, crTok: 0, outTok: 0, localEst: 0, localEstCg: 0, span: 0 };
       const rows = [
-        [t.rowToday, d.periods.today, recToday],
-        [t.rowWeek, d.periods.week, gemRec],
+        { name: t.rowToday, s: pToday, r: recTodayGem, hasFb: Boolean(recTodayObj.hasFallbackEst || pToday.hasFallbackEst), isCg: false },
+        { name: t.rowWeek, s: pWeek, r: gemRec, hasFb: Boolean(recWk.hasFallbackEst || pWeek.hasFallbackEst), isCg: false },
       ];
-      document.getElementById('periodBody').innerHTML = rows.map(([name, s, r]) => {
-        const tok = (s.inTok + s.crTok + s.outTok) > 0
+      if (Number(recTodayCg.localEst || 0) > 1e-4 || Number(recTodayCg.poolTotal || 0) > 1e-4 || Number(pToday.localEstCg || 0) > 1e-4) {
+        rows.push({ name: t.rowTodayCg, s: null, r: recTodayCg, hasFb: false, isCg: true, fallbackLoc: Number(pToday.localEstCg || 0) });
+      }
+      if (Number(cgRec.localEst || 0) > 1e-4 || Number(cgRec.poolTotal || 0) > 1e-4 || Number(pWeek.localEstCg || 0) > 1e-4) {
+        rows.push({ name: t.rowWeekCg, s: null, r: cgRec, hasFb: false, isCg: true, fallbackLoc: Number(pWeek.localEstCg || 0) });
+      }
+      document.getElementById('periodBody').innerHTML = rows.map(row => {
+        const s = row.s;
+        const r = row.r || {};
+        const tok = s && (s.inTok + s.crTok + s.outTok) > 0
           ? `${fmtTok(s.inTok)}/${fmtTok(s.crTok)}/${fmtTok(s.outTok)}` : '-';
+        const tsTxt = s ? `${s.turns}/${s.steps}` : '-';
+        const hasRec = r.localEst !== undefined && r.localEst !== null;
+        const mineVal = hasRec ? Number(r.localEst || 0) : (s ? Number(s.localEst || 0) : Number(row.fallbackLoc || 0));
         const ext = Number(r.externalTotal || 0);
-        const tot = Number(r.poolTotal || s.span || 0);
+        const tot = Number(r.poolTotal !== undefined && r.poolTotal !== null ? r.poolTotal : (s ? s.span || 0 : 0));
         return `
           <tr>
-            <td><strong>${esc(name)}</strong></td>
-            <td class="num">${s.turns}/${s.steps}</td>
+            <td><strong>${esc(row.name)}</strong></td>
+            <td class="num">${esc(tsTxt)}</td>
             <td class="num">${esc(tok)}</td>
-            <td class="num">${fmtSpend(s.localEst, 4, s.hasFallbackEst ? '*' : '')}</td>
+            <td class="num">${fmtSpend(mineVal, 4, row.hasFb ? '*' : '')}</td>
             <td class="num" style="color:${ext > 0.05 ? 'var(--um-ext)' : 'inherit'}">${fmtSpend(ext, 2)}</td>
             <td class="num">${fmtSpend(tot, 2)}</td>
           </tr>
@@ -2192,7 +2364,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (val <= 40) return 40;
       if (val <= 50) return 50;
       if (val <= 75) return 75;
-      return 100;
+      if (val <= 100) return 100;
+      return Math.ceil(val / 25) * 25;
     }
 
     function renderLineChart(series) {
@@ -2210,19 +2383,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return;
       }
 
+      const pres = detectPoolPresence(latestData);
       const showGem = linePoolMode === 'gemini' || linePoolMode === 'both';
-      const showCg = linePoolMode === 'cg' || linePoolMode === 'both';
+      const showG5 = showGem && pres.hasG5;
+      const showCg = linePoolMode === 'cg' || (linePoolMode === 'both' && pres.hasCg);
+      const hasExc = series.some(p => Boolean(p.excursion));
+      const hasRpcGap = series.some(p => Boolean(p.rpcGap));
 
       const legItems = [];
       if (showGem) {
         legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-local)"></i>${esc(t.gemWeekTitle)}</span>`);
-        legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-g5)"></i>${esc(localizePoolLabel('gemini_5h', 'Gemini 5h'))}</span>`);
+        if (showG5) {
+          legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-g5)"></i>${esc(localizePoolLabel('gemini_5h', 'Gemini 5h'))}</span>`);
+        }
       }
       if (showCg) {
         legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-cg)"></i>${esc(t.cgWeekTitle)}</span>`);
       }
       legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-muted);opacity:0.45"></i>${esc(t.pillIdle)}</span>`);
       legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-off);opacity:0.55"></i>${esc(t.chartSleep)}</span>`);
+      if (hasExc) {
+        legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-warn);opacity:0.75"></i>${esc(t.chartExcursion)}</span>`);
+      }
+      if (hasRpcGap) {
+        legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-muted);opacity:0.7"></i>${esc(t.chartRpcGap)}</span>`);
+      }
       document.getElementById('lineLegend').innerHTML = legItems.join('');
 
       const W = Math.max(300, Math.floor(host.clientWidth || 440));
@@ -2244,7 +2429,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const tMax = Math.max(tMin + 60, series[series.length - 1].ts);
       let minRem = 100;
       for (const p of series) {
-        if (showGem) minRem = Math.min(minRem, p.gw, p.g5, showRawNoise ? Math.min(p.rawGw, p.rawG5) : 100);
+        if (!showRawNoise && p.excursion) continue;
+        if (showGem) {
+          minRem = Math.min(minRem, p.gw, showG5 ? p.g5 : 100, showRawNoise ? Math.min(p.rawGw, showG5 ? p.rawG5 : 100) : 100);
+        }
         if (showCg) minRem = Math.min(minRem, p.cw, showRawNoise ? p.rawCw : 100);
       }
       const yMin = minRem >= 50 ? Math.max(0, Math.floor((minRem - 5) / 10) * 10) : 0;
@@ -2255,15 +2443,50 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       let bandsSvg = '';
       let bStart = null;
+      let excStart = null;
+      const flushIdle = endTs => {
+        if (bStart !== null) {
+          const x1 = xOf(bStart), x2 = xOf(endTs);
+          if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
+          bStart = null;
+        }
+      };
+      const flushExc = endTs => {
+        if (excStart !== null) {
+          const x1 = xOf(excStart), x2 = xOf(endTs);
+          const ew = Math.max(2, x2 - x1);
+          bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${ew.toFixed(1)}" height="${plotH}" fill="url(#excHatch)" />`;
+          if (ew > 42) {
+            bandsSvg += `<text x="${(x1 + ew / 2).toFixed(1)}" y="${(padT + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--um-warn)" opacity="0.95">${esc(t.chartExcursion)}</text>`;
+          }
+          excStart = null;
+        }
+      };
       for (let i = 0; i < series.length; i++) {
         const p = series[i];
+        if (p.excursion) {
+          flushIdle(p.ts);
+          if (excStart === null) excStart = p.ts;
+          continue;
+        }
+        if (excStart !== null) {
+          flushExc(p.ts);
+        }
+        if (i > 0 && p.rpcGap) {
+          const gapStartTs = p.gapBeforeSec > 0 ? Math.max(series[i - 1].ts, p.ts - p.gapBeforeSec) : series[i - 1].ts;
+          flushIdle(gapStartTs);
+          const gx1 = xOf(gapStartTs), gx2 = xOf(p.ts);
+          const gw = Math.max(2, gx2 - gx1);
+          bandsSvg += `<rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" stroke="var(--um-muted)" stroke-width="0.6" stroke-dasharray="2,2" opacity="0.7" />`;
+          if (gw > 36) {
+            bandsSvg += `<text x="${(gx1 + gw / 2).toFixed(1)}" y="${(padT + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--um-muted)" opacity="0.9">${esc(t.chartRpcGap)}</text>`;
+          }
+          if (p.idle) bStart = p.ts;
+          continue;
+        }
         if (i > 0 && p.offlineGap) {
           const sleepStartTs = p.gapBeforeSec > 0 ? Math.max(series[i - 1].ts, p.ts - p.gapBeforeSec) : series[i - 1].ts;
-          if (bStart !== null) {
-            const x1 = xOf(bStart), x2 = xOf(sleepStartTs);
-            if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
-            bStart = null;
-          }
+          flushIdle(sleepStartTs);
           const gx1 = xOf(sleepStartTs), gx2 = xOf(p.ts);
           const gw = Math.max(2, gx2 - gx1);
           bandsSvg += `<rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="url(#sleepHatch)" />`;
@@ -2274,16 +2497,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           continue;
         }
         if (p.idle && bStart === null) bStart = p.ts;
-        if (!p.idle && bStart !== null) {
-          const x1 = xOf(bStart), x2 = xOf(p.ts);
-          if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
-          bStart = null;
-        }
+        if (!p.idle && bStart !== null) flushIdle(p.ts);
       }
-      if (bStart !== null) {
-        const x1 = xOf(bStart), x2 = xOf(series[series.length - 1].ts);
-        if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
-      }
+      if (excStart !== null) flushExc(series[series.length - 1].ts);
+      if (bStart !== null) flushIdle(series[series.length - 1].ts);
 
       let resetsSvg = '';
       for (let i = 1; i < series.length; i++) {
@@ -2294,7 +2511,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
 
-      function buildPaths(key, resetFlagKey, withArea) {
+      function buildPaths(key, resetFlagKey, withArea, isRaw = false) {
         let lineD = '';
         let bridgeD = '';
         let areaD = '';
@@ -2309,15 +2526,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               ` L${segPts[segPts.length - 1][0].toFixed(1)},${baseY} Z `;
           }
         };
+        let lastNormalPt = null;
         for (let i = 0; i < series.length; i++) {
           const p = series[i];
           const x = xOf(p.ts);
           const y = yOf(p[key]);
-          const breakGap = i > 0 && Boolean(p.offlineGap);
+          if (!isRaw && p.excursion) {
+            if (segPts.length > 0) {
+              lastNormalPt = segPts[segPts.length - 1];
+              flushSeg();
+              segPts = [];
+            }
+            continue;
+          }
+          if (!isRaw && lastNormalPt !== null) {
+            bridgeD += `M${lastNormalPt[0].toFixed(1)},${lastNormalPt[1].toFixed(1)} L${x.toFixed(1)},${y.toFixed(1)} `;
+            lastNormalPt = null;
+            segPts = [[x, y]];
+            continue;
+          }
+          const breakGap = i > 0 && Boolean(p.offlineGap || p.rpcGap || p.excursionRecovery);
           const breakRst = i > 0 && resetFlagKey && p[resetFlagKey];
           if (breakGap || breakRst) {
+            const hadSeg = segPts.length > 0;
             flushSeg();
-            if (breakGap) {
+            if (breakGap && hadSeg && (isRaw || !series[i - 1].excursion)) {
               const px = xOf(series[i - 1].ts), py = yOf(series[i - 1][key]);
               bridgeD += `M${px.toFixed(1)},${py.toFixed(1)} L${x.toFixed(1)},${y.toFixed(1)} `;
             }
@@ -2337,23 +2570,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${Math.round(v)}%</text>`;
       }).join('');
 
-      const xLabels = [0, 0.5, 1].map(f => {
-        const idx = Math.min(series.length - 1, Math.round(f * (series.length - 1)));
-        const p = series[idx];
-        const lbl = currentWindow === '7d' ? p.iso.slice(5, 10) : p.iso.slice(11, 16);
-        const x = xOf(p.ts);
-        const anchor = f === 0 ? 'start' : (f === 1 ? 'end' : 'middle');
-        return `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(lbl)}</text>`;
+      const tMid = (tMin + tMax) / 2;
+      let midIdx = 0;
+      let midDist = Infinity;
+      for (let i = 0; i < series.length; i++) {
+        const dMid = Math.abs(series[i].ts - tMid);
+        if (dMid < midDist) { midDist = dMid; midIdx = i; }
+      }
+      const xSpecs = [
+        { p: series[0], anchor: 'start', force: true },
+        { p: series[midIdx], anchor: 'middle', force: false },
+        { p: series[series.length - 1], anchor: 'end', force: true },
+      ];
+      const xStartPx = xOf(series[0].ts);
+      const xEndPx = xOf(series[series.length - 1].ts);
+      const xLabels = xSpecs.map(spec => {
+        const x = xOf(spec.p.ts);
+        if (!spec.force && (x - xStartPx < 42 || xEndPx - x < 42)) return '';
+        const lbl = currentWindow === '7d' ? spec.p.iso.slice(5, 10) : spec.p.iso.slice(11, 16);
+        return `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${spec.anchor}" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(lbl)}</text>`;
       }).join('');
 
       let pathsSvg = '';
       if (showRawNoise) {
         if (showGem) {
-          const rgw = buildPaths('rawGw', null, false);
+          const rgw = buildPaths('rawGw', null, false, true);
           pathsSvg += `<path d="${rgw.lineD}" fill="none" stroke="var(--um-local)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
         }
         if (showCg) {
-          const rcw = buildPaths('rawCw', null, false);
+          const rcw = buildPaths('rawCw', null, false, true);
           pathsSvg += `<path d="${rcw.lineD}" fill="none" stroke="var(--um-cg)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
         }
       }
@@ -2364,12 +2609,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         pathsSvg += `<path d="${cwP.lineD}" fill="none" stroke="var(--um-cg)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />`;
       }
       if (showGem) {
-        const g5P = buildPaths('g5', 'resetG5', false);
         const gwP = buildPaths('gw', 'resetGw', true);
         if (gwP.areaD) pathsSvg += `<path d="${gwP.areaD}" fill="url(#gradGem)" />`;
-        if (g5P.bridgeD) pathsSvg += `<path d="${g5P.bridgeD}" fill="none" stroke="var(--um-g5)" stroke-width="1.1" stroke-dasharray="2,4" opacity="0.50" />`;
+        if (showG5) {
+          const g5P = buildPaths('g5', 'resetG5', false);
+          if (g5P.bridgeD) pathsSvg += `<path d="${g5P.bridgeD}" fill="none" stroke="var(--um-g5)" stroke-width="1.1" stroke-dasharray="2,4" opacity="0.50" />`;
+          pathsSvg += `<path d="${g5P.lineD}" fill="none" stroke="var(--um-g5)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" opacity="0.9" />`;
+        }
         if (gwP.bridgeD) pathsSvg += `<path d="${gwP.bridgeD}" fill="none" stroke="var(--um-local)" stroke-width="1.3" stroke-dasharray="2,4" opacity="0.60" />`;
-        pathsSvg += `<path d="${g5P.lineD}" fill="none" stroke="var(--um-g5)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" opacity="0.9" />`;
         pathsSvg += `<path d="${gwP.lineD}" fill="none" stroke="var(--um-local)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />`;
       }
 
@@ -2391,6 +2638,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <rect width="6" height="6" fill="var(--um-sleep-band)" />
             <line x1="0" y1="0" x2="0" y2="6" stroke="var(--um-off)" stroke-width="1" opacity="0.22" />
           </pattern>
+          <pattern id="excHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+            <rect width="6" height="6" fill="var(--um-exc-band)" />
+            <line x1="0" y1="0" x2="0" y2="6" stroke="var(--um-warn)" stroke-width="1" opacity="0.32" />
+          </pattern>
         </defs>
         ${bandsSvg}
         ${yGrid}
@@ -2411,6 +2662,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const handleMove = clientX => {
         const rect = svg.getBoundingClientRect();
+        if (!rect || !rect.width) return;
         const relX = ((clientX - rect.left) / rect.width) * W;
         const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
         const targetTs = tMin + ratio * (tMax - tMin);
@@ -2424,24 +2676,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         cross.setAttribute('x2', cx.toFixed(1));
         cross.setAttribute('visibility', 'visible');
 
-        if (showGem) {
+        if (showGem && !best.excursion) {
           dGw.setAttribute('cx', cx.toFixed(1)); dGw.setAttribute('cy', yOf(best.gw).toFixed(1)); dGw.setAttribute('visibility', 'visible');
-          dG5.setAttribute('cx', cx.toFixed(1)); dG5.setAttribute('cy', yOf(best.g5).toFixed(1)); dG5.setAttribute('visibility', 'visible');
+          if (showG5) {
+            dG5.setAttribute('cx', cx.toFixed(1)); dG5.setAttribute('cy', yOf(best.g5).toFixed(1)); dG5.setAttribute('visibility', 'visible');
+          } else {
+            dG5.setAttribute('visibility', 'hidden');
+          }
         } else {
           dGw.setAttribute('visibility', 'hidden'); dG5.setAttribute('visibility', 'hidden');
         }
-        if (showCg) {
+        if (showCg && !best.excursion) {
           dCw.setAttribute('cx', cx.toFixed(1)); dCw.setAttribute('cy', yOf(best.cw).toFixed(1)); dCw.setAttribute('visibility', 'visible');
         } else {
           dCw.setAttribute('visibility', 'hidden');
         }
 
-        const st = best.offlineGap ? t.stSleepWake : (best.idle ? t.stIdle : t.stActive);
+        const st = best.excursion
+          ? t.stExcursion
+          : (best.rpcGap ? t.stRpcGap : (best.offlineGap ? t.stSleepWake : (best.idle ? t.stIdle : t.stActive)));
+        const tipRows = (best.excursion && !showRawNoise)
+          ? `<div class="tt-row"><span style="color:var(--um-warn)">${esc(t.chartExcursion)}</span><span>-</span></div>`
+          : `
+            ${showGem ? `<div class="tt-row"><span style="color:var(--um-local)">${esc(t.ttGemWk)}</span><span>${esc(t.remWord)} ${best.gw.toFixed(2)}%${esc(fmtNegDelta(best.dgw))}</span></div>` : ''}
+            ${showG5 ? `<div class="tt-row"><span style="color:var(--um-g5)">${esc(t.ttGem5h)}</span><span>${esc(t.remWord)} ${best.g5.toFixed(2)}%${esc(fmtNegDelta(best.dg5))}</span></div>` : ''}
+            ${showCg ? `<div class="tt-row"><span style="color:var(--um-cg)">${esc(t.ttCgWk)}</span><span>${esc(t.remWord)} ${best.cw.toFixed(2)}%${esc(fmtNegDelta(best.dcw))}</span></div>` : ''}
+          `;
         tip.innerHTML = `
           <div class="tt-time"><span>${esc(best.iso.slice(5, 19))}</span><span style="color:var(--um-muted)">${esc(st)}</span></div>
-          ${showGem ? `<div class="tt-row"><span style="color:var(--um-local)">Gem Wk</span><span>${esc(t.remWord)} ${best.gw.toFixed(2)}%${esc(fmtNegDelta(best.dgw))}</span></div>` : ''}
-          ${showGem ? `<div class="tt-row"><span style="color:var(--um-g5)">Gem 5h</span><span>${esc(t.remWord)} ${best.g5.toFixed(2)}%${esc(fmtNegDelta(best.dg5))}</span></div>` : ''}
-          ${showCg ? `<div class="tt-row"><span style="color:var(--um-cg)">C/G Wk</span><span>${esc(t.remWord)} ${best.cw.toFixed(2)}%${esc(fmtNegDelta(best.dcw))}</span></div>` : ''}
+          ${tipRows}
         `;
         tip.classList.add('show');
         const tipW = tip.offsetWidth || 180;
@@ -2512,6 +2775,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const slotW = plotW / n;
       const barW = Math.max(4, Math.min(24, slotW * 0.62));
       const stride = n > 14 ? Math.ceil(n / 6) : (n > 8 ? 2 : 1);
+      const minTailGap = Math.max(1, Math.ceil(stride / 2));
 
       let barsSvg = '';
       let xLbls = '';
@@ -2532,7 +2796,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (vOn > 1e-4) barsSvg += `<rect x="${x.toFixed(1)}" y="${y2.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, y1 - y2).toFixed(1)}" rx="1.5" fill="var(--um-ext)" pointer-events="none" />`;
         if (vOff > 1e-4) barsSvg += `<rect x="${x.toFixed(1)}" y="${y3.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, y2 - y3).toFixed(1)}" rx="1.5" fill="var(--um-off)" pointer-events="none" />`;
 
-        if (i % stride === 0 || i === n - 1) {
+        if ((i % stride === 0 && (n - 1 - i) >= minTailGap) || i === n - 1) {
           xLbls += `<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(b.label)}</text>`;
         }
       });
@@ -2546,6 +2810,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       svg.addEventListener('mousemove', e => {
         const rect = svg.getBoundingClientRect();
+        if (!rect || !rect.width) return;
         const relX = ((e.clientX - rect.left) / rect.width) * W;
         const idx = Math.max(0, Math.min(n - 1, Math.floor((relX - padL) / slotW)));
         const b = buckets[idx];
@@ -2570,22 +2835,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const t = T();
       const m = d.monitor || {};
       const chgs = m.recentChanges || [];
+      const pres = detectPoolPresence(d);
       const filtered = chgs.filter(r => {
         if (chgFilter === 'ext') return r.kind === 'idle' || r.kind === 'offline';
         if (chgFilter === 'reset') return r.kind === 'reset';
         return true;
       });
       document.getElementById('changesBody').innerHTML = filtered.length ? filtered.map(r => {
-        const badgeCls = r.kind === 'offline' ? 'off' : (r.kind === 'idle' ? 'ext' : (r.kind === 'reset' ? 'danger' : 'local'));
+        const badgeCls = r.kind === 'excursion'
+          ? 'warn'
+          : (r.kind === 'rpc_gap' ? '' : (r.kind === 'offline' ? 'off' : (r.kind === 'idle' ? 'ext' : (r.kind === 'reset' ? 'danger' : 'local'))));
         const g5Rem = Math.max(0, 100 - Number(r.g5 || 0));
         const gwRem = Math.max(0, 100 - Number(r.gw || 0));
         const cwRem = Math.max(0, 100 - Number(r.cw || 0));
+        const g5Cell = pres.hasG5 ? `${g5Rem.toFixed(1)}%${esc(fmtNegDelta(r.dg5))}` : '-';
+        const cwCell = pres.hasCg ? `${cwRem.toFixed(1)}%${esc(fmtNegDelta(r.dcw))}` : '-';
         return `
           <tr>
             <td>${esc(r.iso.slice(5, 19))}</td>
-            <td class="num">${g5Rem.toFixed(1)}%${esc(fmtNegDelta(r.dg5))}</td>
+            <td class="num">${g5Cell}</td>
             <td class="num">${gwRem.toFixed(1)}%${esc(fmtNegDelta(r.dgw))}</td>
-            <td class="num">${cwRem.toFixed(1)}%${esc(fmtNegDelta(r.dcw))}</td>
+            <td class="num">${cwCell}</td>
             <td><span class="pill ${badgeCls}">${esc(localizeChangeTag(r))}</span></td>
           </tr>
         `;
@@ -2596,7 +2866,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const t = T();
       const m = d.monitor || {};
       const liveOv = d.liveOverlay || {};
-      document.getElementById('chgMeta').textContent = t.filteredNoise(m.rollbackCountWin || 0);
+      const pres = detectPoolPresence(d);
+      const excCnt = Number(m.excursionCountWin || 0);
+      document.getElementById('chgMeta').textContent = excCnt > 0
+        ? t.filteredWithExc(m.rollbackCountWin || 0, excCnt)
+        : t.filteredNoise(m.rollbackCountWin || 0);
+      const btnPoolCg = document.getElementById('btnPoolCg');
+      const btnBarCw = document.getElementById('btnBarCw');
+      if (btnPoolCg) btnPoolCg.style.display = pres.hasCg ? '' : 'none';
+      if (btnBarCw) btnBarCw.style.display = pres.hasCg ? '' : 'none';
+      if (!pres.hasCg && linePoolMode === 'cg') {
+        linePoolMode = 'gemini';
+        document.querySelectorAll('#poolGroup button').forEach(b => b.classList.toggle('active', b.dataset.pool === 'gemini'));
+      }
+      if (!pres.hasCg && barPoolMode === 'cw') {
+        barPoolMode = 'gw';
+        document.querySelectorAll('#barPoolGroup button').forEach(b => b.classList.toggle('active', b.dataset.bpool === 'gw'));
+      }
       const hintEl = document.getElementById('barOverlayHint');
       if (hintEl) {
         const parts = [];
@@ -2671,7 +2957,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const claudeClassMap = {};
       const usedClaudeSlots = new Set();
       rawModels.slice().sort((a, b) => String(a.model || '').localeCompare(String(b.model || ''))).forEach(m => {
-        if (isClaudeModel(m.model)) {
+        if (m.pool === 'claude_gpt' || isClaudeModel(m.model)) {
           claudeClassMap[m.model] = pickClaudeBarClass(m.model, usedClaudeSlots);
         }
       });
@@ -2680,6 +2966,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         ? rawModels.slice().sort((a, b) => (getModelTotalTok(b) - getModelTotalTok(a)) || ((b.turns || 0) - (a.turns || 0)) || ((b.steps || 0) - (a.steps || 0)))
         : rawModels;
       document.getElementById('modelBars').innerHTML = models.length ? models.map(m => {
+        const is3p = m.pool === 'claude_gpt' || isClaudeModel(m.model);
+        const poolPill = `<span class="pill pool-badge ${is3p ? 'warn' : 'local'}">${esc(is3p ? t.poolBadgeCg : t.poolBadgeGem)}</span>`;
         const estTag = m.rateKind === 'preset' ? t.estPreset : (m.estimated ? t.estSibling : '');
         const shiftTag = (m.rateShifted && m.prevRateWeekly !== null && m.prevRateWeekly !== undefined)
           ? t.ratePrev(Number(m.prevRateWeekly).toFixed(2))
@@ -2706,8 +2994,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return `
           <div class="mbar-row">
             <div class="mbar-top">
-              <span class="mbar-name">${esc(m.model)}</span>
-              <span style="font-family:var(--um-mono);font-weight:700">${primaryValHtml}</span>
+              <span style="display:flex;align-items:center;gap:5px;min-width:0;">${poolPill}<span class="mbar-name">${esc(m.model)}</span></span>
+              <span style="font-family:var(--um-mono);font-weight:700;flex-shrink:0;">${primaryValHtml}</span>
             </div>
             <div class="mbar-track"><div class="${barCls}" style="width:${fillW.toFixed(1)}%"></div></div>
             <div class="mbar-sub">
@@ -2721,23 +3009,36 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const turns = d.recentTurns || [];
       document.getElementById('recentBody').innerHTML = turns.length ? turns.map(turn => {
         const rowCls = turn.contaminated ? 'row-warn' : '';
-        const stLocal = localizeTurnStatus(turn.status);
+        const rawSt = String(turn.status || '');
+        const stLocal = localizeTurnStatus(rawSt);
         let stPill = `<span class="pill">${esc(stLocal)}</span>`;
         if (turn.contaminated) {
           stPill = `<span class="pill warn" title="${esc(t.contamTip)}">${esc(t.contamPill)}</span>`;
-        } else if (turn.status === '转录补录') {
+        } else if (rawSt.includes('转录补录')) {
           stPill = `<span class="pill local">${esc(stLocal)}</span>`;
-        } else if (turn.status === '正常') {
+        } else if (rawSt === '正常') {
           stPill = `<span class="pill ok">${esc(t.normalPill)}</span>`;
+        }
+        let modelTip = turn.fullModel || turn.model || '';
+        let estTip = '';
+        if (Array.isArray(turn.modelsFull) && turn.modelsFull.length >= 2) {
+          const mTxt = turn.modelsFull.join(' + ');
+          if (turn.poolSplit) {
+            const mp = t.mixedPoolTip(mTxt, fmtSpend(turn.poolSplit.gemini || 0, 4), fmtSpend(turn.poolSplit.claude_gpt || 0, 4));
+            modelTip = mp;
+            estTip = mp;
+          } else {
+            modelTip = mTxt;
+          }
         }
         return `
           <tr class="${rowCls}">
             <td>${esc(turn.endIso.slice(5, 16))}</td>
             <td>${esc(turn.workspace.slice(0, 12))}</td>
-            <td>${esc(turn.model)}</td>
+            <td title="${esc(modelTip)}">${esc(turn.model)}</td>
             <td class="num">${turn.steps}</td>
-            <td class="num">${esc(fmtSpendStr(turn.est))}</td>
-            <td class="num">${esc(fmtSpendStr(turn.obs))}</td>
+            <td class="num"${estTip ? ` title="${esc(estTip)}"` : ''}>${esc(fmtSpendStr(turn.est))}</td>
+            <td class="num">${esc(localizeObsStr(turn.obs))}</td>
             <td>${stPill}</td>
           </tr>
         `;
@@ -2777,9 +3078,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function renderAllFromLatest() {
       const t = T();
       if (latestData) {
-        document.getElementById('metaLine').textContent = t.updatedAt(latestData.generatedAt.slice(11, 19));
+        document.getElementById('metaLine').textContent = t.updatedAt(String(latestData.generatedAt || '').slice(11, 19));
         renderOverview(latestData);
-        renderMonitor(latestData);
+        if (activeTab === 'monitor') renderMonitor(latestData);
         renderLedger(latestData);
         renderSettingsDiag(latestData);
       }
@@ -2878,6 +3179,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       ` : '';
 
       const steps = (det.expensiveSteps || []).slice(0, 5);
+      const showNodeCol = steps.some(sr => sr.nodeLabel && !sr.isSelf) || (det.children && det.children.length > 0);
       const stepsHtml = steps.length ? `
         <div>
           <div class="sess-det-sec-title">${esc(t.sessDetSteps)}</div>
@@ -2887,6 +3189,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <tr>
                   <th class="num">${esc(t.sessThStepNo)}</th>
                   <th>${esc(t.sessThStepTime)}</th>
+                  ${showNodeCol ? `<th>${esc(t.sessThStepNode)}</th>` : ''}
                   <th>${esc(t.sessThModel)}</th>
                   <th class="num">${esc(t.sessThTok)}</th>
                   <th class="num">${esc(t.sessThQuota)}</th>
@@ -2903,6 +3206,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   return `<tr>
                     <td class="num">#${sr.step}</td>
                     <td>${esc(sr.iso)}</td>
+                    ${showNodeCol ? `<td>${esc(sr.nodeLabel || '-')}</td>` : ''}
                     <td>${esc(sr.model.replace(/^gemini-4-/, ''))}</td>
                     <td class="num">${esc(`${fmtTok(sr.inTok)}/${fmtTok(sr.crTok)}/${fmtTok(sr.outTok)}`)}</td>
                     <td class="num">${esc(qTxt)}</td>
@@ -2975,84 +3279,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return html;
     }
 
-    function renderSessionsPane(d) {
+    function renderSessionsTreeOnly(d) {
       const t = T();
       if (!d || !d.ok) return;
-
-      document.getElementById('sessMetaLine').textContent = `${t.updatedAt((d.generatedAt || '').slice(11, 19))} · ${d.windowSinceIso || '-'}`;
       const sum = d.summary || {};
-      const cal = d.calibration || {};
-      const rec = d.reconciliation || {};
-
-      const spendSub = (sum.uncalibratedTok || 0) > 0
-        ? t.sessCardUncal(fmtTok(sum.uncalibratedTok))
-        : t.sessCardAllCal;
-
-      let recMain = '-';
-      let recSub = t.sessCardRecNoLedger;
-      if (rec.ledgerLocalEstGw !== null && rec.ledgerLocalEstGw !== undefined) {
-        const diffVal = Number(rec.diffGw || 0);
-        const diffStr = `${diffVal >= 0 ? '+' : '-'}${Math.abs(diffVal).toFixed(4)}%`;
-        recMain = diffStr;
-        recSub = `${t.sessCardRecDiff(fmtSpend(rec.ledgerLocalEstGw, 4), diffStr)} · ${t.sessRecNote}`;
-      }
-
-      document.getElementById('sessSummaryGrid').innerHTML = `
-        <div class="card sess-sum-card">
-          <div class="sess-sum-lbl">${esc(t.sessCardCount)}</div>
-          <div class="sess-sum-val">${sum.rootSessions || 0} / ${sum.subagentNodes || 0}</div>
-          <div class="sess-sum-sub">${esc(t.sessCardCountSub(sum.activeNodesTotal || 0, sum.rootSessions || 0, cal.calibratedModelCount || 0))}</div>
-        </div>
-        <div class="card sess-sum-card">
-          <div class="sess-sum-lbl">${esc(t.sessCardSpend)}</div>
-          <div class="sess-sum-val">${esc(fmtSpend(sum.weeklyPct || 0, 4))} <span class="sess-sum-sub">(5h ${esc(fmtSpend(sum.fiveHPct || 0, 2))})</span></div>
-          <div class="sess-sum-sub">${esc(spendSub)}</div>
-        </div>
-        <div class="card sess-sum-card">
-          <div class="sess-sum-lbl">${esc(t.sessCardSubShare)}</div>
-          <div class="sess-sum-val">${Number(sum.subagentSharePct || 0).toFixed(1)}%</div>
-          <div class="sess-sum-sub">${esc(t.sessCardSubSub(fmtSpend(sum.subagentWeeklyPct || 0, 4), fmtTok(sum.subagentTok || 0)))}</div>
-        </div>
-        <div class="card sess-sum-card">
-          <div class="sess-sum-lbl">${esc(t.sessCardRec)}</div>
-          <div class="sess-sum-val">${esc(recMain)}</div>
-          <div class="sess-sum-sub">${esc(recSub)}</div>
-        </div>
-      `;
-
-      // Populate project dropdown dynamically while preserving active selection
-      const projects = Array.isArray(d.projects) ? d.projects : [];
-      const projSel = document.getElementById('sessProjSelect');
-      if (projSel) {
-        const curVal = sessProject;
-        projSel.innerHTML = `<option value="" id="optProjAll">${esc(t.optProjAll)} (${projects.length})</option>` + projects.map(p => (
-          `<option value="${esc(p.project)}">${esc(fmtProjName(p.project))} (${p.weeklyPct > 1e-5 ? fmtSpend(p.weeklyPct, 3) : fmtTok(p.totTok)})</option>`
-        )).join('');
-        projSel.value = projects.some(p => p.project === curVal) ? curVal : '';
-      }
-      document.getElementById('sessProjClearHint').textContent = sessProject ? t.sessClickClear : '';
-
-      const projHost = document.getElementById('sessProjectsCard');
-      projHost.innerHTML = projects.length ? projects.slice(0, 8).map(p => {
-        const isAct = sessProject === p.project;
-        const pct = Math.max(0, Math.min(100, Number(p.sharePct || 0)));
-        const rightTxt = p.weeklyPct > 1e-5
-          ? `${fmtSpend(p.weeklyPct, 4)} (${pct.toFixed(1)}%)`
-          : `${fmtTok(p.totTok)} (${pct.toFixed(1)}%)`;
-        return `
-          <div class="proj-chip-row${isAct ? ' active' : ''}" data-proj-filter="${esc(p.project)}">
-            <div class="proj-top">
-              <span style="font-weight:600">${esc(fmtProjName(p.project))}</span>
-              <span style="font-family:var(--um-mono);font-weight:700">${esc(rightTxt)}</span>
-            </div>
-            <div class="proj-track"><div class="proj-fill" style="width:${(pct > 0 ? Math.max(1.5, pct) : 0).toFixed(1)}%"></div></div>
-            <div class="sess-meta-line" style="margin-top:3px;">
-              <span>${esc(t.sessProjMeta(p.sessions, p.subagents, p.steps, fmtTok(p.totTok)))}</span>
-            </div>
-          </div>
-        `;
-      }).join('') : `<div class="card empty">${esc(t.sessNoData)}</div>`;
-
       const sessions = Array.isArray(d.sessions) ? d.sessions : [];
       document.getElementById('sessCountSub').textContent = `${sessions.length} / ${sum.matchedTrees || sessions.length}`;
 
@@ -3105,6 +3335,104 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }).join('') : `<div class="card empty">${esc(t.sessNoData)}</div>`;
     }
 
+    function renderSessionsPane(d) {
+      const t = T();
+      if (!d || !d.ok) return;
+
+      document.getElementById('sessMetaLine').textContent = `${t.updatedAt((d.generatedAt || '').slice(11, 19))} · ${d.windowSinceIso || '-'}`;
+      const sum = d.summary || {};
+      const cal = d.calibration || {};
+      const rec = d.reconciliation || {};
+
+      const gemWk = Number(sum.gemWeeklyPct || 0);
+      const cgWk = Number(sum.cgWeeklyPct || 0);
+      const hasBothPools = gemWk > 1e-5 && cgWk > 1e-5;
+      const spendMainHtml = hasBothPools
+        ? `${esc(t.sessCardSplit(fmtSpend(gemWk, 2), fmtSpend(cgWk, 2)))}`
+        : `${esc(fmtSpend(sum.weeklyPct || 0, 4))} <span class="sess-sum-sub">(5h ${esc(fmtSpend(sum.fiveHPct || 0, 2))})</span>`;
+      const spendSub = (sum.uncalibratedTok || 0) > 0
+        ? t.sessCardUncal(fmtTok(sum.uncalibratedTok))
+        : (hasBothPools ? `5h ${fmtSpend(sum.fiveHPct || 0, 2)} · ${t.sessCardAllCal}` : t.sessCardAllCal);
+
+      let recMain = '-';
+      let recSub = t.sessCardRecNoLedger;
+      if (rec.ledgerLocalEstGw !== null && rec.ledgerLocalEstGw !== undefined) {
+        const diffG = Number(rec.diffGw || 0);
+        const diffGStr = `${diffG >= 0 ? '+' : '-'}${Math.abs(diffG).toFixed(4)}%`;
+        const hasCgRec = (rec.ledgerLocalEstCw !== null && rec.ledgerLocalEstCw !== undefined)
+          && (Number(rec.ledgerLocalEstCw || 0) > 1e-5 || Number(rec.sessionsCgWeeklyPct || 0) > 1e-5);
+        if (hasCgRec) {
+          const diffC = rec.diffCw !== null && rec.diffCw !== undefined
+            ? Number(rec.diffCw)
+            : (Number(rec.sessionsCgWeeklyPct || 0) - Number(rec.ledgerLocalEstCw || 0));
+          const diffCStr = `${diffC >= 0 ? '+' : '-'}${Math.abs(diffC).toFixed(2)}%`;
+          recMain = `Gem ${diffG >= 0 ? '+' : '-'}${Math.abs(diffG).toFixed(2)}%`;
+          recSub = `${t.sessCardRecGem(fmtSpend(rec.ledgerLocalEstGw, 2), diffGStr)} · ${t.sessCardRecCg(fmtSpend(rec.ledgerLocalEstCw, 2), diffCStr)}`;
+        } else {
+          recMain = diffGStr;
+          recSub = `${t.sessCardRecDiff(fmtSpend(rec.ledgerLocalEstGw, 4), diffGStr)} · ${t.sessRecNote}`;
+        }
+      }
+
+      document.getElementById('sessSummaryGrid').innerHTML = `
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardCount)}</div>
+          <div class="sess-sum-val">${sum.rootSessions || 0} / ${sum.subagentNodes || 0}</div>
+          <div class="sess-sum-sub">${esc(t.sessCardCountSub(sum.activeNodesTotal || 0, sum.rootSessions || 0, cal.calibratedModelCount || 0))}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardSpend)}</div>
+          <div class="sess-sum-val">${spendMainHtml}</div>
+          <div class="sess-sum-sub">${esc(spendSub)}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardSubShare)}</div>
+          <div class="sess-sum-val">${Number(sum.subagentSharePct || 0).toFixed(1)}%</div>
+          <div class="sess-sum-sub">${esc(t.sessCardSubSub(fmtSpend(sum.subagentWeeklyPct || 0, 4), fmtTok(sum.subagentTok || 0)))}</div>
+        </div>
+        <div class="card sess-sum-card">
+          <div class="sess-sum-lbl">${esc(t.sessCardRec)}</div>
+          <div class="sess-sum-val">${esc(recMain)}</div>
+          <div class="sess-sum-sub">${esc(recSub)}</div>
+        </div>
+      `;
+
+      // Populate project dropdown dynamically while preserving active selection
+      const projects = Array.isArray(d.projects) ? d.projects : [];
+      const projSel = document.getElementById('sessProjSelect');
+      if (projSel) {
+        const curVal = sessProject;
+        projSel.innerHTML = `<option value="" id="optProjAll">${esc(t.optProjAll)} (${projects.length})</option>` + projects.map(p => (
+          `<option value="${esc(p.project)}">${esc(fmtProjName(p.project))} (${p.weeklyPct > 1e-5 ? fmtSpend(p.weeklyPct, 3) : fmtTok(p.totTok)})</option>`
+        )).join('');
+        projSel.value = projects.some(p => p.project === curVal) ? curVal : '';
+      }
+      document.getElementById('sessProjClearHint').textContent = sessProject ? t.sessClickClear : '';
+
+      const projHost = document.getElementById('sessProjectsCard');
+      projHost.innerHTML = projects.length ? projects.slice(0, 8).map(p => {
+        const isAct = sessProject === p.project;
+        const pct = Math.max(0, Math.min(100, Number(p.sharePct || 0)));
+        const rightTxt = p.weeklyPct > 1e-5
+          ? `${fmtSpend(p.weeklyPct, 4)} (${pct.toFixed(1)}%)`
+          : `${fmtTok(p.totTok)} (${pct.toFixed(1)}%)`;
+        return `
+          <div class="proj-chip-row${isAct ? ' active' : ''}" data-proj-filter="${esc(p.project)}">
+            <div class="proj-top">
+              <span style="font-weight:600">${esc(fmtProjName(p.project))}</span>
+              <span style="font-family:var(--um-mono);font-weight:700">${esc(rightTxt)}</span>
+            </div>
+            <div class="proj-track"><div class="proj-fill" style="width:${(pct > 0 ? Math.max(1.5, pct) : 0).toFixed(1)}%"></div></div>
+            <div class="sess-meta-line" style="margin-top:3px;">
+              <span>${esc(t.sessProjMeta(p.sessions, p.subagents, p.steps, fmtTok(p.totTok)))}</span>
+            </div>
+          </div>
+        `;
+      }).join('') : `<div class="card empty">${esc(t.sessNoData)}</div>`;
+
+      renderSessionsTreeOnly(d);
+    }
+
     async function loadSessionsData(clearDetailCache = false) {
       const t = T();
       const seq = ++sessReqSeq;
@@ -3150,20 +3478,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         });
         if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = det;
-        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        if (sessOverviewData) renderSessionsTreeOnly(sessOverviewData);
       } catch (err) {
         if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = { ok: false, error: err.message };
-        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        if (sessOverviewData) renderSessionsTreeOnly(sessOverviewData);
       }
     }
 
     async function refreshAll() {
       const t = T();
+      const seq = ++dashReqSeq;
+      const reqWin = currentWindow;
       const btn = document.getElementById('refreshBtn');
       btn.disabled = true;
       try {
-        const data = await postApi('/api/dashboard', { window: currentWindow, recent: 25 });
+        const data = await postApi('/api/dashboard', { window: reqWin, recent: 25 });
+        if (seq !== dashReqSeq) return;
         if (data.uiVersion) {
           if (!bootUiVersion) bootUiVersion = data.uiVersion;
           else if (data.uiVersion !== bootUiVersion) {
@@ -3174,9 +3505,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         latestData = data;
         renderAllFromLatest();
       } catch (err) {
+        if (seq !== dashReqSeq) return;
         document.getElementById('metaLine').textContent = t.refreshFail(err.message);
       } finally {
-        btn.disabled = false;
+        if (seq === dashReqSeq) btn.disabled = false;
       }
     }
 
@@ -3185,7 +3517,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const toast = document.getElementById('opsToast');
       toast.textContent = t.running;
       try {
-        const res = await postApi('/api/action', { action, ...bodyParams });
+        const res = await postApi('/api/action', { action, lang: effLang(), ...bodyParams });
         toast.textContent = res.message || (res.ok ? t.done : res.error);
         await refreshAll();
       } catch (err) {
@@ -3285,7 +3617,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const cid = expBtn.dataset.toggleExpand;
         if (sessExpanded.has(cid)) sessExpanded.delete(cid);
         else sessExpanded.add(cid);
-        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        if (sessOverviewData) renderSessionsTreeOnly(sessOverviewData);
         return;
       }
       const detBtn = e.target.closest('[data-toggle-detail]');
@@ -3297,13 +3629,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           sessDetailOpen.add(cid);
           if (!sessDetailCache[cid]) loadSessionDetail(cid);
         }
-        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        if (sessOverviewData) renderSessionsTreeOnly(sessOverviewData);
         return;
       }
       const moreBtn = e.target.closest('[data-show-all-children]');
       if (moreBtn) {
         sessShowAllChildren.add(moreBtn.dataset.showAllChildren);
-        if (sessOverviewData) renderSessionsPane(sessOverviewData);
+        if (sessOverviewData) renderSessionsTreeOnly(sessOverviewData);
       }
     });
 
@@ -3357,7 +3689,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.querySelectorAll('#modelSortGroup button').forEach(b => b.classList.remove('active'));
         el.classList.add('active');
         modelSortMode = el.dataset.msort === 'token' ? 'token' : 'quota';
-        localStorage.setItem('um_model_sort', modelSortMode);
+        safeSetStorage('um_model_sort', modelSortMode);
         if (latestData) renderLedger(latestData);
       });
     });
@@ -3369,14 +3701,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     document.getElementById('langToggleBtn').addEventListener('click', () => {
       langPref = effLang() === 'zh-CN' ? 'en' : 'zh-CN';
-      localStorage.setItem('um_lang', langPref);
+      safeSetStorage('um_lang', langPref);
       applyStaticI18n();
       renderAllFromLatest();
     });
 
     document.getElementById('langSelect').addEventListener('change', e => {
       langPref = e.target.value || 'auto';
-      localStorage.setItem('um_lang', langPref);
+      safeSetStorage('um_lang', langPref);
       applyStaticI18n();
       renderAllFromLatest();
     });
@@ -3400,8 +3732,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     });
 
     if (typeof ResizeObserver !== 'undefined') {
+      let _roTimer = null;
       const ro = new ResizeObserver(() => {
-        if (activeTab === 'monitor' && latestData) renderMonitor(latestData);
+        if (activeTab !== 'monitor' || !latestData) return;
+        if (_roTimer) clearTimeout(_roTimer);
+        _roTimer = setTimeout(() => {
+          _roTimer = null;
+          requestAnimationFrame(() => {
+            if (activeTab === 'monitor' && latestData) {
+              const m = latestData.monitor || {};
+              renderLineChart(m.series || []);
+              renderBarChart(m.buckets || []);
+            }
+          });
+        }, 120);
       });
       ro.observe(document.getElementById('pane-monitor'));
     }
