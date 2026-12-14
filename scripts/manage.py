@@ -28,9 +28,9 @@ def _read_version():
     manifest = os.path.join(PLUGIN_ASSETS_DIR, "plugin.json")
     try:
         with open(manifest, "r", encoding="utf-8") as f:
-            return str(json.load(f).get("version") or "0.3.1")
+            return str(json.load(f).get("version") or "0.4.0")
     except Exception:
-        return "0.3.1"
+        return "0.4.0"
 
 
 def default_plugin_dir():
@@ -386,7 +386,7 @@ def main():
                     else "add this folder to PATH"
                 )
                 print(f"  Note       : {cli_dir} is not on PATH ({hint})")
-        print("\nNext: Enable 'usage-monitor' in Antigravity -> Extensions / Plugins.")
+        print("\nNext: Enable 'usage-monitor' in Antigravity -> Extensions / Plugins.\nUpgrading from v0.3.x JSONL? Run 'agy-usage --migrate' to import legacy logs losslessly into usage.db.")
     elif args.cmd == "uninstall":
         info = uninstall_plugin(
             plugin_dir=args.plugin_dir,

@@ -1,12 +1,12 @@
 {
   "name": "usage-monitor",
   "displayName": "Antigravity Usage Monitor",
-  "version": "0.3.1",
-  "description": "Local Antigravity shared-pool quota reconciliation, 1-minute denoised watermark monitor, quiet-window model rate calibration, and bilingual Extensions sidecar dashboard.",
+  "version": "0.4.0",
+  "description": "Local Antigravity shared-pool quota reconciliation, SQLite WAL telemetry, quiet-window model rate calibration, and bilingual Extensions sidecar dashboard.",
   "logo": "logo.svg",
   "suggestedPrompts": [
-    "Run agy-usage to inspect today's and this week's quota attribution and calibrated model rates",
+    "Run agy-usage --live to inspect today's and this week's quota attribution and calibrated model rates",
     "Run agy-usage --monitor-changes to inspect recent shared-pool watermark changes",
-    "Run agy-usage --backfill to enrich historical ledger turns with per-step token and model metadata"
+    "Run agy-usage --migrate to losslessly import legacy JSONL logs into SQLite usage.db"
   ]
 }

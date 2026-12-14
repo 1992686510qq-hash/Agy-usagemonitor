@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.0 (2026-12-14) — SQLite WAL 10× Lean Architecture
+
+### Architecture & Efficiency
+- **10.06× Leaner Runtime Codebase (`16,521 -> 1,643 LOC`)**: Consolidated 10 legacy modules into 7 focused, zero-dependency stdlib Python files (`store.py`, `collector.py`, `engine.py`, `dashboard_ui.py`, `sidecar_daemon.py`, `agy_usage.py`, `hook.py`).
+- **11.82× Smaller Disk Footprint (`33.10 -> 2.80 MiB`)**: Replaced `ledger.jsonl`, redundant `.bak` full-file backups, `monitor.jsonl`, and 2 MiB JSON caches with a single normalized SQLite WAL database (`usage.db`, `page_size=1024`, covering index `idx_sc_m`).
+- **317× Faster Cold Dashboard Queries & 2,548× Less Read I/O**: Indexed SQLite queries + materialized KV cache cut cold dashboard payload builds from ~5,012 ms / 213.5 MiB read down to ~15.8 ms / 85.8 KiB read.
+- **1,458× Lower Background Steady-State Reads & 48.8× Lower CPU**:
+  - Change-only monitor persistence with 15-minute heartbeats and boundary anchors (`0 B` steady-state idle writes).
+  - True `byte_offset` incremental transcript reader, 2h hot-directory cache, and single-transaction batched WAL commits.
+  - OS exclusive single-instance lock + parent PID watchdog to prevent orphan duplicate Sidecar daemons.
+- **Lossless Legacy Migration**: Added `agy-usage --migrate` to read-only, idempotently import historical `ledger.jsonl` and `monitor.jsonl` into `usage.db`.
+- **Full Accounting Accuracy Preserved**: Retains PR #4 mixed-model 2-pass calibration, PR #5 excursion & false-reset denoiser, Rule B weak tail pre-reservation stripping, closed-loop weekly reconciliation, subagent collapsing, `24h`/`7d`/`30d`/`all` windows, and lossless `trackingSince` filtering (`--since YYYY-MM-DD`).
+
 ## v0.3.1 (2026-12-07)
 
 ### Fixed

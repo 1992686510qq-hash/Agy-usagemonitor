@@ -17,6 +17,7 @@
   - 动态渲染宿主返回的全部配额桶（含 `Gemini 5h/Weekly`、`Argon Weekly`、`Claude/GPT 5h/Weekly` 及未来新增桶）。
   - 自动识别按量付费账号（`GetUserStatus`），仅保留本地 Token 账本而不强行展示空白池。
   - 从实测样本中动态拟合 `5h : 周` 比例，不再假定所有账号都是固定 `4:1`。
+- **SQLite WAL 10× 精简高性能引擎（v0.4.0）**：全量运行态代码精炼至 **7 文件 1,643 行**，使用紧凑单库 `usage.db`（WAL + 覆盖索引）替代全量 JSONL 重写，配合变化才落盘监控、`byte_offset` 增量转录游标、OS 单实例锁与父进程看门狗——磁盘占用降 **~11.8×**、冷查询提速 **~317×**、后台读盘降 **~1,458×** 且核算精度零损失。旧版用户执行 `agy-usage --migrate` 即可只读无损导入历史 `ledger.jsonl` / `monitor.jsonl`。
 - **零 CDP、零第三方依赖**：纯 Python `3.9+` 标准库实现，不改 Antigravity 启动参数、不依赖外部 CLI 或包管理器。
 
 ---

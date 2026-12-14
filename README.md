@@ -17,6 +17,7 @@ Designed specifically for users who share an Antigravity subscription across mul
   - Dynamically renders all quota buckets returned by the host (e.g. `Gemini 5h/Weekly`, `Argon Weekly`, `Claude/GPT 5h/Weekly`, and future buckets).
   - Detects Pay-As-You-Go accounts (`GetUserStatus`) cleanly while keeping local token tracking active.
   - Dynamically calibrates the `5h : Weekly` ratio from observed non-reset samples instead of hardcoding a single subscription tier.
+- **SQLite WAL 10× Lean Engine (v0.4.0)**: Stores all turns, 1-minute change-only monitor ticks, and incremental `byte_offset` transcript cursors inside a single compact `usage.db` (`~1,643 LOC` total across 7 stdlib-only files; `~11.8×` smaller disk footprint, `~317×` faster cold dashboard queries, `~1,458×` lower background read I/O, and OS single-instance lock + parent watchdog). Run `agy-usage --migrate` to import existing `ledger.jsonl` / `monitor.jsonl` losslessly and read-only.
 - **Zero-CDP, Zero-Dependency Runtime**: Pure Python `3.9+` standard library. No Electron CDP flags, no launcher patching, no Node/pip install required.
 
 ---

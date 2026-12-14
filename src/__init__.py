@@ -1,4 +1,1 @@
-# -*- coding: utf-8 -*-
-"""Antigravity Usage Monitor package."""
-
-__version__ = "0.3.1"
+"""Antigravity Usage Monitor Lite (v2 SQLite engine)."""
